@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>PixCake Sync</title>
+  <style>
+    html, body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: #F0F1F2;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      html, body { background: #000000; color: #FFFFFF; }
+    }
+    #composeApp {
+      width: 100%;
+      height: 100%;
+      position: fixed;
+      inset: 0;
+    }
+    #splash {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      z-index: 999;
+      background: inherit;
+      transition: opacity 0.25s ease;
+    }
+    #splash.hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+    .spinner {
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      border: 3px solid rgba(52, 130, 255, 0.22);
+      border-top-color: #3482FF;
+      animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+  <script>
+    window.__pixcakeBridge = {
+      hasTauri() {
+        return !!(window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function');
+      },
+      async invokeJson(cmd, argsJson) {
+        if (!this.hasTauri()) {
+          return JSON.stringify({ __error: '未检测到 Tauri 运行时（请在 PixCake Sync 客户端中运行）' });
+        }
+        try {
+          const args = argsJson ? JSON.parse(argsJson) : {};
+          const res = await window.__TAURI_INTERNALS__.invoke(cmd, args);
+          return JSON.stringify({ ok: res });
+        } catch (err) {
+          const msg = typeof err === 'string' ? err : (err && err.message ? err.message : String(err));
+          return JSON.stringify({ __error: msg });
+        }
+      },
+      async loadOppoSansBase64() {
+        try {
+          const resp = await fetch('./fonts/OPPOSans4.ttf', { credentials: 'omit' });
+          if (resp.ok) {
+            const buf = await resp.arrayBuffer();
+            const bytes = new Uint8Array(buf);
+            const chunks = [];
+            const step = 0x8000;
+            for (let i = 0; i < bytes.length; i += step) {
+              chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + step)));
+            }
+            return btoa(chunks.join(''));
+          }
+        } catch (e) {
+          console.warn('fetch OPPOSans4.ttf failed:', e);
+        }
+        if (!this.hasTauri()) return '';
+        try {
+          const b64 = await window.__TAURI_INTERNALS__.invoke('load_system_cjk_font', {});
+          return typeof b64 === 'string' ? b64 : '';
+        } catch (e) {
+          console.warn('load_system_cjk_font failed:', e);
+          return '';
+        }
+      },
+      hideSplash() {
+        const el = document.getElementById('splash');
+        if (el) el.classList.add('hidden');
+      }
+    };
+  </script>
+</head>
+<body>
+  <div id="splash">
+    <div class="spinner"></div>
+    <div style="font-size: 13px; opacity: 0.7;">PixCake Sync 正在启动…</div>
+  </div>
+  <div id="composeApp"></div>
+  <script src="composeApp.js"></script>
+</body>
+</html>

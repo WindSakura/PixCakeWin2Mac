@@ -1,0 +1,543 @@
+use crate::paths::{parse_account_uid, reject_symlink, safe_sql_ident};
+use anyhow::{anyhow, Context, Result};
+use base64::Engine;
+use rusqlite::backup::Backup;
+use rusqlite::types::{Value, ValueRef};
+use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value as JsonValue};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const INDEX_RELATIVES: [&str; 2] = ["db/personal/user-base.db", "db/user-base.db"];
+
+/// Allowlisted path fields inside `project.db`.
+pub const PATH_FIELDS: [(&str, &str, &str); 10] = [
+    ("thumbnail", "originalImagePath", "original"),
+    ("thumbnail", "thumbnailImagePath", "attachment"),
+    ("thumbnail", "smallOriginPath", "attachment"),
+    ("sub_thumbnail", "originalImagePath", "original"),
+    ("thumb_opt_record", "presetJsonPath", "attachment"),
+    ("thumb_opt_record", "paletteJsonPath", "attachment"),
+    ("thumb_opt_record_bak", "presetJsonPath", "attachment"),
+    ("thumb_opt_record_bak", "paletteJsonPath", "attachment"),
+    ("cloud_preset_record_v2", "presetJsonPath", "attachment"),
+    ("scene_enhance_cache", "cachePath", "attachment"),
+];
+
+pub const NON_FATAL_ATTACHMENT_TABLES: [&str; 1] = ["thumb_opt_record_bak"];
+
+pub const CONFLICT_TABLES: [(&str, &str); 8] = [
+    ("project", "id"),
+    ("recycle_bin_project", "id"),
+    ("cloudTrash", "id"),
+    ("craft_project", "projectId"),
+    ("scene_enhance_project", "localProjectId"),
+    ("cheese_project_map", "projectId"),
+    ("typeset", "projectId"),
+    ("camera_custom_name", "projectId"),
+];
+
+pub fn lookup_path_field_kind(table: &str, field: &str) -> Option<&'static str> {
+    PATH_FIELDS
+        .iter()
+        .find(|(t, f, _)| *t == table && *f == field)
+        .map(|(_, _, k)| *k)
+}
+
+pub fn is_non_fatal_attachment_table(table: &str) -> bool {
+    NON_FATAL_ATTACHMENT_TABLES.contains(&table)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalProjectEntry {
+    pub project_id: i64,
+    pub account: String,
+    pub user_id: i64,
+    pub name: String,
+    pub app_version: Option<String>,
+    pub thumbnail_count: i64,
+    pub edited_count: i64,
+    pub star_count: i64,
+    pub update_time: i64,
+    pub visit_time: i64,
+    pub index_db: PathBuf,
+    pub project_dir: PathBuf,
+    pub has_project_db: bool,
+    pub index_row: Map<String, JsonValue>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDbStats {
+    pub thumbnails: i64,
+    pub starred: i64,
+    pub active_opt_records: i64,
+    pub presets_config_detail: i64,
+}
+
+pub fn open_readonly(path: &Path) -> Result<Connection> {
+    reject_symlink(path)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)
+        .with_context(|| format!("只读打开数据库失败：{}", path.display()))?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    Ok(conn)
+}
+
+pub fn open_readwrite(path: &Path) -> Result<Connection> {
+    reject_symlink(path)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)
+        .with_context(|| format!("读写打开数据库失败：{}", path.display()))?;
+    conn.busy_timeout(Duration::from_secs(10))?;
+    Ok(conn)
+}
+
+pub fn quick_check(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA quick_check")?;
+    let rows: Vec<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if rows != vec!["ok".to_string()] {
+        return Err(anyhow!("数据库完整性检查失败：{rows:?}"));
+    }
+    Ok(())
+}
+
+/// Consistent snapshot of an SQLite database using the official SQLite Online Backup API.
+pub fn backup_sqlite(source: &Path, destination: &Path) -> Result<()> {
+    reject_symlink(source)?;
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if destination.exists() {
+        fs::remove_file(destination)?;
+    }
+    let src = open_readonly(source)?;
+    let mut dst = Connection::open(destination)
+        .with_context(|| format!("创建备份库失败：{}", destination.display()))?;
+    {
+        let backup = Backup::new(&src, &mut dst)?;
+        backup.run_to_completion(100, Duration::from_millis(5), None)?;
+    }
+    dst.execute_batch("PRAGMA journal_mode=DELETE;")?;
+    quick_check(&dst)?;
+    Ok(())
+}
+
+pub fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
+    safe_sql_ident(table)?;
+    let sql = format!("PRAGMA table_info(\"{table}\")");
+    let mut stmt = conn.prepare(&sql)?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(cols)
+}
+
+pub fn existing_tables(conn: &Connection) -> Result<HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type='table'")?;
+    let set = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<std::result::Result<HashSet<_>, _>>()?;
+    Ok(set)
+}
+
+pub fn sql_value_ref_to_json(val: ValueRef<'_>) -> JsonValue {
+    match val {
+        ValueRef::Null => JsonValue::Null,
+        ValueRef::Integer(i) => JsonValue::from(i),
+        ValueRef::Real(f) => serde_json::Number::from_f64(f)
+            .map(JsonValue::Number)
+            .unwrap_or(JsonValue::Null),
+        ValueRef::Text(bytes) => JsonValue::String(String::from_utf8_lossy(bytes).into_owned()),
+        ValueRef::Blob(bytes) => {
+            let mut m = Map::new();
+            m.insert(
+                "base64".to_string(),
+                JsonValue::String(base64::engine::general_purpose::STANDARD.encode(bytes)),
+            );
+            JsonValue::Object(m)
+        }
+    }
+}
+
+pub fn json_to_sql_value(val: &JsonValue) -> Result<Value> {
+    match val {
+        JsonValue::Null => Ok(Value::Null),
+        JsonValue::Bool(b) => Ok(Value::Integer(if *b { 1 } else { 0 })),
+        JsonValue::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(Value::Integer(i))
+            } else if let Some(u) = n.as_u64() {
+                Ok(Value::Integer(u as i64))
+            } else if let Some(f) = n.as_f64() {
+                Ok(Value::Real(f))
+            } else {
+                Err(anyhow!("不支持的数字类型：{n}"))
+            }
+        }
+        JsonValue::String(s) => Ok(Value::Text(s.clone())),
+        JsonValue::Object(map) => {
+            if map.len() == 1 {
+                if let Some(JsonValue::String(b64)) = map.get("base64") {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .context("解码 index-row.json 中的 base64 BLOB 失败")?;
+                    return Ok(Value::Blob(bytes));
+                }
+            }
+            Ok(Value::Text(serde_json::to_string(val)?))
+        }
+        JsonValue::Array(_) => Ok(Value::Text(serde_json::to_string(val)?)),
+    }
+}
+
+pub fn find_target_index(data_dir: &Path, account: &str) -> Option<PathBuf> {
+    let user_dir = data_dir.join("db").join(account);
+    for rel in INDEX_RELATIVES {
+        let cand = user_dir.join(rel);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+pub fn discover_accounts(data_dir: &Path) -> Vec<String> {
+    let db_dir = data_dir.join("db");
+    let Ok(rd) = fs::read_dir(&db_dir) else {
+        return Vec::new();
+    };
+    let mut accounts = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if parse_account_uid(&name).is_ok() && entry.path().is_dir() {
+            accounts.push(name);
+        }
+    }
+    accounts.sort();
+    accounts
+}
+
+pub fn read_project_db_stats(project_db: &Path) -> Result<ProjectDbStats> {
+    let conn = open_readonly(project_db)?;
+    quick_check(&conn)?;
+    let tables = existing_tables(&conn)?;
+
+    let thumbnails = if tables.contains("thumbnail") {
+        conn.query_row("SELECT count(*) FROM thumbnail", [], |r| r.get(0))?
+    } else {
+        0
+    };
+    let starred = if tables.contains("thumbnail") {
+        let cols = table_columns(&conn, "thumbnail")?;
+        if cols.iter().any(|c| c == "starLevel") {
+            conn.query_row(
+                "SELECT count(*) FROM thumbnail WHERE starLevel > 0",
+                [],
+                |r| r.get(0),
+            )?
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let active_opt_records = if tables.contains("thumb_opt_record") {
+        conn.query_row("SELECT count(*) FROM thumb_opt_record", [], |r| r.get(0))?
+    } else {
+        0
+    };
+    let presets_config_detail = if tables.contains("presets_config_detail") {
+        conn.query_row("SELECT count(*) FROM presets_config_detail", [], |r| r.get(0))?
+    } else {
+        0
+    };
+
+    Ok(ProjectDbStats {
+        thumbnails,
+        starred,
+        active_opt_records,
+        presets_config_detail,
+    })
+}
+
+pub fn list_local_projects(data_dir: &Path) -> Result<Vec<LocalProjectEntry>> {
+    let db_dir = data_dir.join("db");
+    if !db_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut seen: HashSet<(String, i64)> = HashSet::new();
+    let mut results = Vec::new();
+
+    for account in discover_accounts(data_dir) {
+        let uid = parse_account_uid(&account)?;
+        let user_dir = db_dir.join(&account);
+        for rel in INDEX_RELATIVES {
+            let index_path = user_dir.join(rel);
+            if !index_path.is_file() {
+                continue;
+            }
+            let conn = match open_readonly(&index_path) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            let cols = table_columns(&conn, "project")?;
+            let col_set: HashSet<&str> = cols.iter().map(|s| s.as_str()).collect();
+            if !["id", "name", "disable", "cloudProjectType"]
+                .iter()
+                .all(|req| col_set.contains(req))
+            {
+                continue;
+            }
+            let mut stmt = conn.prepare(
+                "SELECT * FROM project WHERE disable=0 AND cloudProjectType=-1",
+            )?;
+            let col_names: Vec<String> = stmt
+                .column_names()
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let mut map = Map::new();
+                for (i, name) in col_names.iter().enumerate() {
+                    map.insert(name.clone(), sql_value_ref_to_json(row.get_ref(i)?));
+                }
+                let pid = map.get("id").and_then(|v| v.as_i64()).unwrap_or(-1);
+                if pid < 0 || !seen.insert((account.clone(), pid)) {
+                    continue;
+                }
+                let project_dir = user_dir.join(format!("project_{pid}"));
+                let project_db = project_dir.join("project.db");
+                let has_project_db = project_db.is_file();
+                let star_count = if has_project_db {
+                    read_project_db_stats(&project_db)
+                        .map(|s| s.starred)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                results.push(LocalProjectEntry {
+                    project_id: pid,
+                    account: account.clone(),
+                    user_id: map.get("userId").and_then(|v| v.as_i64()).unwrap_or(uid),
+                    name: map
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    app_version: map
+                        .get("appVersion")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string),
+                    thumbnail_count: map
+                        .get("thumbnailCount")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0),
+                    edited_count: map
+                        .get("editedCount")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0),
+                    star_count,
+                    update_time: map
+                        .get("update_time")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0),
+                    visit_time: map
+                        .get("visit_time")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0),
+                    index_db: index_path.clone(),
+                    project_dir,
+                    has_project_db,
+                    index_row: map,
+                });
+            }
+        }
+    }
+
+    results.sort_by(|a, b| b.visit_time.cmp(&a.visit_time).then_with(|| b.update_time.cmp(&a.update_time)));
+    Ok(results)
+}
+
+pub fn check_target_conflicts(
+    index_db: Option<&Path>,
+    data_dir: &Path,
+    workspace_root: &Path,
+    account: &str,
+    project_id: i64,
+    allow_existing_project: bool,
+) -> Result<Vec<String>> {
+    let mut conflicts = Vec::new();
+    let project_db_dir = data_dir
+        .join("db")
+        .join(account)
+        .join(format!("project_{project_id}"));
+    let workspace_project_dir = workspace_root
+        .join("project")
+        .join(account)
+        .join(project_id.to_string());
+
+    if !allow_existing_project {
+        if project_db_dir.exists() || project_db_dir.is_symlink() {
+            conflicts.push(format!("项目数据库目录已存在：{}", project_db_dir.display()));
+        }
+        if workspace_project_dir.exists() || workspace_project_dir.is_symlink() {
+            conflicts.push(format!(
+                "工作区项目目录已存在：{}",
+                workspace_project_dir.display()
+            ));
+        }
+    }
+
+    if let Some(idx) = index_db {
+        if idx.is_file() {
+            let conn = open_readonly(idx)?;
+            let tables = existing_tables(&conn)?;
+            for (table, id_col) in CONFLICT_TABLES {
+                if allow_existing_project && table == "project" {
+                    continue;
+                }
+                if !tables.contains(table) {
+                    continue;
+                }
+                let cols = table_columns(&conn, table)?;
+                if !cols.iter().any(|c| c == id_col) {
+                    continue;
+                }
+                safe_sql_ident(table)?;
+                safe_sql_ident(id_col)?;
+                let sql = format!("SELECT 1 FROM \"{table}\" WHERE \"{id_col}\"=?1 LIMIT 1");
+                let hit: Option<i64> = conn
+                    .query_row(&sql, [project_id], |r| r.get(0))
+                    .ok();
+                if hit.is_some() {
+                    conflicts.push(format!("索引库表 {table}.{id_col} 中已存在项目 {project_id}"));
+                }
+            }
+        }
+    }
+
+    Ok(conflicts)
+}
+
+/// Extract ordered distinct text paths for allowlisted fields in `project.db`.
+pub fn extract_distinct_path_fields(
+    project_db: &Path,
+) -> Result<Vec<(String, String, String, String)>> {
+    let conn = open_readonly(project_db)?;
+    let tables = existing_tables(&conn)?;
+    let mut out = Vec::new();
+    for (table, field, kind) in PATH_FIELDS {
+        if !tables.contains(table) {
+            continue;
+        }
+        let cols = table_columns(&conn, table)?;
+        if !cols.iter().any(|c| c == field) {
+            continue;
+        }
+        safe_sql_ident(table)?;
+        safe_sql_ident(field)?;
+        let sql = format!(
+            "SELECT DISTINCT \"{field}\" FROM \"{table}\" WHERE typeof(\"{field}\")='text' AND \"{field}\" != '' ORDER BY \"{field}\""
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let vals: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for val in vals {
+            out.push((
+                table.to_string(),
+                field.to_string(),
+                kind.to_string(),
+                val,
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Compute a stable content fingerprint of a local project (project.db tables & active opt_record files)
+/// independent of OS-specific absolute prefixes so Win/Mac comparisons are deterministic.
+pub fn compute_project_fingerprint(entry: &LocalProjectEntry) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(entry.project_id.to_le_bytes());
+    hasher.update(entry.name.as_bytes());
+    hasher.update(entry.update_time.to_le_bytes());
+    hasher.update(entry.thumbnail_count.to_le_bytes());
+    hasher.update(entry.edited_count.to_le_bytes());
+
+    let pdb = entry.project_dir.join("project.db");
+    if pdb.is_file() {
+        let conn = open_readonly(&pdb)?;
+        let tables = existing_tables(&conn)?;
+        let mut ordered_summary: BTreeMap<String, String> = BTreeMap::new();
+
+        if tables.contains("thumbnail") {
+            let mut stmt = conn.prepare(
+                "SELECT id, starLevel, currentOptRecordId, lastOptRecordId, update_time, oriFileFastMD5, uuidKey FROM thumbnail ORDER BY id",
+            )?;
+            let mut acc = String::new();
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0).unwrap_or(0);
+                let star: i64 = r.get(1).unwrap_or(0);
+                let cur: i64 = r.get(2).unwrap_or(0);
+                let last: i64 = r.get(3).unwrap_or(0);
+                let upd: i64 = r.get(4).unwrap_or(0);
+                let md5: String = r.get(5).unwrap_or_default();
+                let uuid: String = r.get(6).unwrap_or_default();
+                acc.push_str(&format!("{id}|{star}|{cur}|{last}|{upd}|{md5}|{uuid};"));
+            }
+            ordered_summary.insert("thumbnail".into(), acc);
+        }
+        if tables.contains("presets_config_detail") {
+            let mut stmt = conn.prepare(
+                "SELECT id, thumbId, beautifyCfg, paletteCfg, update_time FROM presets_config_detail ORDER BY id",
+            )?;
+            let mut acc = String::new();
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0).unwrap_or(0);
+                let tid: i64 = r.get(1).unwrap_or(0);
+                let b: String = r.get(2).unwrap_or_default();
+                let p: String = r.get(3).unwrap_or_default();
+                let u: i64 = r.get(4).unwrap_or(0);
+                acc.push_str(&format!("{id}|{tid}|{u}|{}|{};", b.len(), p.len()));
+                hasher.update(b.as_bytes());
+                hasher.update(p.as_bytes());
+            }
+            ordered_summary.insert("presets_config_detail".into(), acc);
+        }
+        if tables.contains("thumb_opt_record") {
+            let mut stmt = conn.prepare(
+                "SELECT id, uuid, thumbnailId, created_time, optJson FROM thumb_opt_record ORDER BY id",
+            )?;
+            let mut acc = String::new();
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0).unwrap_or(0);
+                let uuid: String = r.get(1).unwrap_or_default();
+                let tid: i64 = r.get(2).unwrap_or(0);
+                let ct: i64 = r.get(3).unwrap_or(0);
+                let oj: String = r.get(4).unwrap_or_default();
+                acc.push_str(&format!("{id}|{uuid}|{tid}|{ct}|{oj};"));
+            }
+            ordered_summary.insert("thumb_opt_record".into(), acc);
+        }
+        for (k, v) in ordered_summary {
+            hasher.update(k.as_bytes());
+            hasher.update(v.as_bytes());
+        }
+    }
+
+    Ok(format!("{:x}", hasher.finalize()))
+}

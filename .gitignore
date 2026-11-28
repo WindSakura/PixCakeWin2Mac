@@ -1,0 +1,32 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Rust / Tauri build outputs
+target/
+src-tauri/target/
+src-tauri/gen/
+dist-macos-portable/
+dist-windows-portable/
+
+# Gradle / Kotlin Wasm build outputs
+ui-coui/.gradle/
+ui-coui/build/
+ui-coui/dist/
+ui-coui/kotlin-js-store/
+*.log
+
+# Local portable runtime data (never commit user configs or backups)
+portable/
+portable.flag
+local-config.json
+local-state.json
+.pixcake-sync/

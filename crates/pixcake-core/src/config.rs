@@ -1,0 +1,325 @@
+use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PathMappingRule {
+    pub id: String,
+    pub label: String,
+    pub windows_prefix: String,
+    pub mac_prefix: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncPolicy {
+    AutoOnExit,
+    PollAndExit,
+    ManualOnly,
+}
+
+impl Default for SyncPolicy {
+    fn default() -> Self {
+        Self::PollAndExit
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectSelectionMode {
+    SelectedOnly,
+    AllLocal,
+}
+
+impl Default for ProjectSelectionMode {
+    fn default() -> Self {
+        Self::SelectedOnly
+    }
+}
+
+/// Shared configuration stored inside `<SyncHub>/hub-config.json` so Windows and macOS stay aligned.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubConfig {
+    pub version: u32,
+    pub mappings: Vec<PathMappingRule>,
+    pub selection_mode: ProjectSelectionMode,
+    /// Project IDs explicitly enabled for auto-sync (when `selection_mode == SelectedOnly`).
+    pub enabled_projects: BTreeSet<i64>,
+    /// Project IDs explicitly ignored (when `selection_mode == AllLocal`).
+    pub ignored_projects: BTreeSet<i64>,
+    pub include_originals: bool,
+    pub max_snapshots_per_project: usize,
+    pub updated_utc: String,
+    pub updated_by: String,
+}
+
+impl Default for HubConfig {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            mappings: Vec::new(),
+            selection_mode: ProjectSelectionMode::SelectedOnly,
+            enabled_projects: BTreeSet::new(),
+            ignored_projects: BTreeSet::new(),
+            include_originals: false,
+            max_snapshots_per_project: 5,
+            updated_utc: chrono::Utc::now().to_rfc3339(),
+            updated_by: current_device_label(),
+        }
+    }
+}
+
+impl HubConfig {
+    pub fn is_project_auto_sync(&self, project_id: i64) -> bool {
+        match self.selection_mode {
+            ProjectSelectionMode::SelectedOnly => self.enabled_projects.contains(&project_id),
+            ProjectSelectionMode::AllLocal => !self.ignored_projects.contains(&project_id),
+        }
+    }
+
+    pub fn set_project_auto_sync(&mut self, project_id: i64, enabled: bool) {
+        match self.selection_mode {
+            ProjectSelectionMode::SelectedOnly => {
+                if enabled {
+                    self.enabled_projects.insert(project_id);
+                } else {
+                    self.enabled_projects.remove(&project_id);
+                }
+            }
+            ProjectSelectionMode::AllLocal => {
+                if enabled {
+                    self.ignored_projects.remove(&project_id);
+                } else {
+                    self.ignored_projects.insert(project_id);
+                }
+            }
+        }
+        self.updated_utc = chrono::Utc::now().to_rfc3339();
+    }
+}
+
+/// Per-machine configuration stored in portable dir or OS app-data dir.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalConfig {
+    pub device_id: String,
+    pub device_name: String,
+    pub pixcake_data_dir: String,
+    pub pixcake_workspace_dir: Option<String>,
+    pub sync_hub_dir: String,
+    pub sync_policy: SyncPolicy,
+    pub poll_interval_secs: u64,
+    pub auto_sync_paused: bool,
+    pub notifications_enabled: bool,
+    pub launch_at_login: bool,
+    pub theme_mode: String, // "system" | "light" | "dark"
+}
+
+impl Default for LocalConfig {
+    fn default() -> Self {
+        let data_dir = default_pixcake_data_dir();
+        Self {
+            device_id: Uuid::new_v4().to_string(),
+            device_name: current_device_label(),
+            pixcake_data_dir: data_dir.to_string_lossy().to_string(),
+            pixcake_workspace_dir: None,
+            sync_hub_dir: default_sync_hub_dir().to_string_lossy().to_string(),
+            sync_policy: SyncPolicy::PollAndExit,
+            poll_interval_secs: 20,
+            auto_sync_paused: false,
+            notifications_enabled: true,
+            launch_at_login: false,
+            theme_mode: "system".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimePaths {
+    pub portable: bool,
+    pub app_dir: PathBuf,
+    pub config_file: PathBuf,
+    pub local_state_file: PathBuf,
+    pub log_file: PathBuf,
+}
+
+pub fn current_os_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+pub fn current_device_label() -> String {
+    let host = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| current_os_name().to_string());
+    format!("{}-{}", current_os_name(), host)
+}
+
+pub fn default_pixcake_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = dirs::home_dir() {
+            return home.join("Library/Application Support/PixCake-qt_pro");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("PixCake-qt_pro");
+        }
+        if let Some(cfg) = dirs::config_dir() {
+            return cfg.join("PixCake-qt_pro");
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("PixCake-qt_pro")
+}
+
+pub fn default_sync_hub_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        let wdx = PathBuf::from("/Volumes/WDX SN770");
+        if wdx.is_dir() {
+            return wdx.join("PixCakeSyncHub");
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("PixCakeSyncHub")
+}
+
+/// Detect portable mode:
+/// - Check env `PIXCAKE_SYNC_PORTABLE_DIR`
+/// - Check sibling `portable` / `portable.flag` next to executable (or next to `.app` bundle on macOS)
+pub fn detect_runtime_paths(override_app_dir: Option<&Path>) -> RuntimePaths {
+    if let Some(dir) = override_app_dir {
+        return RuntimePaths {
+            portable: true,
+            app_dir: dir.to_path_buf(),
+            config_file: dir.join("local-config.json"),
+            local_state_file: dir.join("local-state.json"),
+            log_file: dir.join("pixcake-sync.log"),
+        };
+    }
+
+    if let Ok(env_dir) = std::env::var("PIXCAKE_SYNC_PORTABLE_DIR") {
+        let p = PathBuf::from(env_dir);
+        return RuntimePaths {
+            portable: true,
+            app_dir: p.clone(),
+            config_file: p.join("local-config.json"),
+            local_state_file: p.join("local-state.json"),
+            log_file: p.join("pixcake-sync.log"),
+        };
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        let mut candidate_roots = Vec::new();
+        if let Some(parent) = exe.parent() {
+            candidate_roots.push(parent.to_path_buf());
+            // macOS bundle layout: Foo.app/Contents/MacOS/foo -> check Foo.app's parent dir
+            #[cfg(target_os = "macos")]
+            {
+                if parent.ends_with("Contents/MacOS") {
+                    if let Some(app_parent) = parent
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .and_then(|p| p.parent())
+                    {
+                        candidate_roots.push(app_parent.to_path_buf());
+                    }
+                }
+            }
+        }
+        for root in candidate_roots {
+            let portable_dir = root.join("portable");
+            let portable_flag = root.join("portable.flag");
+            let portable_toml = root.join("pixcake-sync-portable");
+            if portable_dir.is_dir() || portable_flag.is_file() || portable_toml.is_file() {
+                return RuntimePaths {
+                    portable: true,
+                    app_dir: portable_dir.clone(),
+                    config_file: portable_dir.join("local-config.json"),
+                    local_state_file: portable_dir.join("local-state.json"),
+                    log_file: portable_dir.join("pixcake-sync.log"),
+                };
+            }
+        }
+    }
+
+    let std_dir = dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("PixCakeSync");
+    RuntimePaths {
+        portable: false,
+        app_dir: std_dir.clone(),
+        config_file: std_dir.join("local-config.json"),
+        local_state_file: std_dir.join("local-state.json"),
+        log_file: std_dir.join("pixcake-sync.log"),
+    }
+}
+
+pub fn load_local_config(paths: &RuntimePaths) -> Result<LocalConfig> {
+    if !paths.config_file.is_file() {
+        return Ok(LocalConfig::default());
+    }
+    let text = fs::read_to_string(&paths.config_file)
+        .with_context(|| format!("读取本机配置失败：{}", paths.config_file.display()))?;
+    let cfg: LocalConfig = serde_json::from_str(&text)
+        .with_context(|| format!("解析本机配置失败：{}", paths.config_file.display()))?;
+    Ok(cfg)
+}
+
+pub fn save_local_config(paths: &RuntimePaths, cfg: &LocalConfig) -> Result<()> {
+    fs::create_dir_all(&paths.app_dir)?;
+    atomic_write_json(&paths.config_file, cfg)
+}
+
+pub fn load_hub_config(hub_dir: &Path) -> Result<HubConfig> {
+    let path = hub_dir.join("hub-config.json");
+    if !path.is_file() {
+        return Ok(HubConfig::default());
+    }
+    let text = fs::read_to_string(&path)
+        .with_context(|| format!("读取同步仓配置失败：{}", path.display()))?;
+    let cfg: HubConfig = serde_json::from_str(&text)
+        .with_context(|| format!("解析同步仓配置失败：{}", path.display()))?;
+    Ok(cfg)
+}
+
+pub fn save_hub_config(hub_dir: &Path, cfg: &HubConfig) -> Result<()> {
+    if hub_dir.as_os_str().is_empty() {
+        return Err(anyhow!("同步仓目录不能为空"));
+    }
+    fs::create_dir_all(hub_dir)?;
+    atomic_write_json(&hub_dir.join("hub-config.json"), cfg)
+}
+
+pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("无效目标路径：{}", path.display()))?;
+    fs::create_dir_all(parent)?;
+    let mut text = serde_json::to_string_pretty(value)?;
+    text.push('\n');
+    let tmp = parent.join(format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+        Uuid::new_v4().simple()
+    ));
+    fs::write(&tmp, text.as_bytes())?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
