@@ -62,12 +62,12 @@ jobs:
       matrix:
         include:
           - label: macOS Apple Silicon (arm64)
-            os: macos-14
+            os: macos-latest
             rust_target: aarch64-apple-darwin
             platform: macos
             arch: arm64
           - label: macOS Intel (x64)
-            os: macos-14
+            os: macos-latest
             rust_target: x86_64-apple-darwin
             platform: macos
             arch: x64
@@ -99,7 +99,9 @@ jobs:
         run: cargo test -p pixcake-core
 
       - name: Install Tauri CLI v2
-        uses: taiki-e/install-action@cargo-tauri
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli@2
 
       - name: Build macOS portable bundle
         if: matrix.platform == 'macos'
