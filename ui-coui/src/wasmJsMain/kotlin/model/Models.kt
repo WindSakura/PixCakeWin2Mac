@@ -35,6 +35,7 @@ data class LocalConfig(
     val autoSyncPaused: Boolean = false,
     val notificationsEnabled: Boolean = true,
     val launchAtLogin: Boolean = false,
+    val closeToTray: Boolean = true,
     val themeMode: String = "system",
 )
 

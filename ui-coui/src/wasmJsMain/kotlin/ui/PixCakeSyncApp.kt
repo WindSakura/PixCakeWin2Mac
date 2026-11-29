@@ -1070,7 +1070,7 @@ private fun SettingsPage(
                             if (newMapWin.isNotBlank() && newMapMac.isNotBlank()) {
                                 val rule = PathMappingRule(
                                     id = "map-${hubCfg.mappings.size + 1}-${newMapWin.hashCode()}",
-                                    label = newMapLabel.ifBlank { "${newMapWin.trim()} ↔ ${newMapMac.trim()}" },
+                                    label = newMapLabel.ifBlank { "${newMapWin.trim()} ⇄ ${newMapMac.trim()}" },
                                     windowsPrefix = newMapWin.trim(),
                                     macPrefix = newMapMac.trim(),
                                 )
@@ -1128,7 +1128,7 @@ private fun SettingsPage(
         }
 
         item(key = "mappings_cat") {
-            PreferenceCategory(title = "双系统路径映射（Win ↔ Mac，同步仓共享）")
+            PreferenceCategory(title = "双系统路径映射（Win ⇄ Mac，同步仓共享）")
             Card(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp)) {
                 CardListGroup {
                     hubCfg.mappings.forEach { rule ->
@@ -1136,7 +1136,7 @@ private fun SettingsPage(
                         item {
                             BasicComponent(
                                 title = rule.label,
-                                summary = "${rule.windowsPrefix}  ↔  ${rule.macPrefix}",
+                                summary = "${rule.windowsPrefix}  ⇄  ${rule.macPrefix}",
                                 endActions = {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         if (check != null) {
@@ -1226,9 +1226,29 @@ private fun SettingsPage(
         }
 
         item(key = "app_cat") {
-            PreferenceCategory(title = "客户端与外观")
+            PreferenceCategory(title = "后台常驻与外观")
             Card(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp)) {
                 CardListGroup {
+                    item {
+                        SwitchPreference(
+                            title = "开机自启动",
+                            summary = "登录系统时静默启动至菜单栏 / 托盘，持续后台监听并自动同步",
+                            checked = localCfg.launchAtLogin,
+                            onCheckedChange = { checked ->
+                                onSave(localCfg.copy(launchAtLogin = checked), hubCfg)
+                            },
+                        )
+                    }
+                    item {
+                        SwitchPreference(
+                            title = "关闭窗口时最小化到后台常驻",
+                            summary = "关闭主窗口后保持后台同步运行，点击菜单栏 / 托盘图标可随时恢复",
+                            checked = localCfg.closeToTray,
+                            onCheckedChange = { checked ->
+                                onSave(localCfg.copy(closeToTray = checked), hubCfg)
+                            },
+                        )
+                    }
                     item {
                         OverlayDropdownPreference(
                             title = "界面主题（COUI 17）",

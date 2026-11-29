@@ -103,6 +103,10 @@ impl HubConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Per-machine configuration stored in portable dir or OS app-data dir.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,6 +121,8 @@ pub struct LocalConfig {
     pub auto_sync_paused: bool,
     pub notifications_enabled: bool,
     pub launch_at_login: bool,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
     pub theme_mode: String, // "system" | "light" | "dark"
 }
 
@@ -134,6 +140,7 @@ impl Default for LocalConfig {
             auto_sync_paused: false,
             notifications_enabled: true,
             launch_at_login: false,
+            close_to_tray: true,
             theme_mode: "system".to_string(),
         }
     }

@@ -45,16 +45,32 @@ pub fn get_status(state: State<'_, AppState>) -> Result<DaemonStatusSnapshot, St
 
 #[tauri::command]
 pub fn get_configs(state: State<'_, AppState>) -> Result<FullConfigPayload, String> {
-    let (local, hub) = state.service.load_configs().map_err(|e| e.to_string())?;
+    let (mut local, hub) = state.service.load_configs().map_err(|e| e.to_string())?;
+    local.launch_at_login = crate::autostart::is_autostart_enabled();
     Ok(FullConfigPayload { local, hub })
 }
 
 #[tauri::command]
 pub fn save_configs(
     state: State<'_, AppState>,
-    local: LocalConfig,
+    mut local: LocalConfig,
     mut hub: HubConfig,
 ) -> Result<FullConfigPayload, String> {
+    let current_auto = crate::autostart::is_autostart_enabled();
+    if local.launch_at_login != current_auto {
+        let applied = crate::autostart::set_autostart_enabled(local.launch_at_login)
+            .map_err(|e| e.to_string())?;
+        local.launch_at_login = applied;
+        state.service.log(
+            "info",
+            if applied {
+                "已开启开机自启动（后台静默常驻）"
+            } else {
+                "已关闭开机自启动"
+            },
+        );
+    }
+
     for rule in &mut hub.mappings {
         rule.windows_prefix = normalize_windows_path(&rule.windows_prefix);
         rule.mac_prefix = normalize_mac_path(&rule.mac_prefix);
@@ -70,6 +86,24 @@ pub fn save_configs(
         .service
         .log("info", "配置已更新并同步至 Sync Hub");
     Ok(FullConfigPayload { local, hub })
+}
+
+#[tauri::command]
+pub fn set_autostart(state: State<'_, AppState>, enabled: bool) -> Result<bool, String> {
+    let applied = crate::autostart::set_autostart_enabled(enabled).map_err(|e| e.to_string())?;
+    if let Ok(mut local) = load_local_config(&state.service.paths) {
+        local.launch_at_login = applied;
+        let _ = save_local_config(&state.service.paths, &local);
+    }
+    state.service.log(
+        "info",
+        if applied {
+            "已开启开机自启动（登录后自动后台常驻同步）"
+        } else {
+            "已关闭开机自启动"
+        },
+    );
+    Ok(applied)
 }
 
 #[tauri::command]
