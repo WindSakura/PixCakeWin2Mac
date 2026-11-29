@@ -30,3 +30,7 @@ portable.flag
 local-config.json
 local-state.json
 .pixcake-sync/
+
+# Local-only developer handoff notes (kept on shared drive, never pushed to GitHub)
+LOCAL_DEV_GUIDE.md
+*.local.md
