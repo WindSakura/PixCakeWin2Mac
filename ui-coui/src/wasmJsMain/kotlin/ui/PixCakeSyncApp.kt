@@ -7,18 +7,19 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -27,8 +28,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import bridge.TauriBridge
 import io.github.suqi8.coui.kmp.basic.BasicComponent
@@ -36,11 +39,14 @@ import io.github.suqi8.coui.kmp.basic.ButtonDefaults
 import io.github.suqi8.coui.kmp.basic.Card
 import io.github.suqi8.coui.kmp.basic.CardListGroup
 import io.github.suqi8.coui.kmp.basic.EmptyState
+import io.github.suqi8.coui.kmp.basic.FloatingNavigationBar
+import io.github.suqi8.coui.kmp.basic.FloatingNavigationBarItem
 import io.github.suqi8.coui.kmp.basic.Icon
 import io.github.suqi8.coui.kmp.basic.IconButton
-import io.github.suqi8.coui.kmp.basic.NavigationRail
-import io.github.suqi8.coui.kmp.basic.NavigationRailItem
+import io.github.suqi8.coui.kmp.basic.Scaffold
+import io.github.suqi8.coui.kmp.basic.SnackbarHost
 import io.github.suqi8.coui.kmp.basic.SnackbarHostState
+import io.github.suqi8.coui.kmp.basic.Switch
 import io.github.suqi8.coui.kmp.basic.TagView
 import io.github.suqi8.coui.kmp.basic.TagViewDefaults
 import io.github.suqi8.coui.kmp.basic.Text
@@ -48,6 +54,8 @@ import io.github.suqi8.coui.kmp.basic.TextButton
 import io.github.suqi8.coui.kmp.basic.TextField
 import io.github.suqi8.coui.kmp.basic.TopTips
 import io.github.suqi8.coui.kmp.blur.MaterialBlurDefaults
+import io.github.suqi8.coui.kmp.blur.layerBackdrop
+import io.github.suqi8.coui.kmp.effect.LocalMaterialBackdrop
 import io.github.suqi8.coui.kmp.icon.COUIIcons
 import io.github.suqi8.coui.kmp.icon.extended.Add
 import io.github.suqi8.coui.kmp.icon.extended.Backup
@@ -82,11 +90,11 @@ import model.MappingCheckResult
 import model.PathMappingRule
 import model.SyncedProjectView
 
-private enum class AppTab(val label: String) {
-    Projects("项目"),
-    Activity("动态"),
-    Backups("回滚"),
-    Settings("设置"),
+private enum class AppTab(val label: String, val icon: ImageVector) {
+    Projects("项目", COUIIcons.Photos),
+    Activity("动态", COUIIcons.Recent),
+    Backups("回滚", COUIIcons.Backup),
+    Settings("设置", COUIIcons.Settings),
 }
 
 private fun textStylesWithFont(fontFamily: FontFamily?): TextStyles {
@@ -122,10 +130,10 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
     var localCfg by remember { mutableStateOf(LocalConfig()) }
     var hubCfg by remember { mutableStateOf(HubConfig()) }
     var mappingChecks by remember { mutableStateOf<Map<String, MappingCheckResult>>(emptyMap()) }
-    var currentTab by remember { mutableStateOf(AppTab.Projects) }
     var busy by remember { mutableStateOf(false) }
     var errorBanner by remember { mutableStateOf<String?>(null) }
 
+    val pagerState = rememberPagerState(pageCount = { AppTab.entries.size })
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
@@ -143,6 +151,20 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
             }
         TauriBridge.checkMappings()
             .onSuccess { list -> mappingChecks = list.associateBy { it.id } }
+    }
+
+    fun triggerSync() {
+        if (busy) return
+        scope.launch {
+            busy = true
+            TauriBridge.triggerSyncNow()
+                .onSuccess {
+                    status = it
+                    snackbarHostState.showSnackbar("同步扫描已完成")
+                }
+                .onFailure { snackbarHostState.showSnackbar("同步失败：${it.message}") }
+            busy = false
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -164,205 +186,190 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
     val textStyles = remember(fontFamily) { textStylesWithFont(fontFamily) }
 
     COUITheme(controller = controller, textStyles = textStyles) {
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(COUITheme.colorScheme.backgroundWithCard),
-        ) {
-            NavigationRail(
-                header = {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.padding(top = 18.dp, bottom = 12.dp),
+        // Record the pager into a page backdrop so the COUI 17 floating capsule bottom bar blurs it.
+        val shellBackdrop = rememberPageBackdrop()
+        val barMaterialBackdrop = rememberMaterialBackdropProvider(shellBackdrop)
+
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            snackbarHost = { SnackbarHost(state = snackbarHostState) },
+            bottomBar = {
+                CompositionLocalProvider(LocalMaterialBackdrop provides barMaterialBackdrop) {
+                    FloatingNavigationBar(
+                        expansionVisible = true,
+                        expansion = {
+                            Box(
+                                modifier = Modifier.size(56.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                IconButton(
+                                    onClick = { triggerSync() },
+                                    enabled = !busy,
+                                    backgroundColor = COUITheme.colorScheme.primary,
+                                    cornerRadius = 28.dp,
+                                    minWidth = 56.dp,
+                                    minHeight = 56.dp,
+                                ) {
+                                    Icon(
+                                        imageVector = COUIIcons.Refresh,
+                                        contentDescription = "立即同步",
+                                        tint = COUITheme.colorScheme.labelOnColor,
+                                    )
+                                }
+                            }
+                        },
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(COUITheme.colorScheme.primary),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = "PC",
-                                style = COUITheme.textStyles.bodyS,
-                                fontWeight = FontWeight.Bold,
-                                color = COUITheme.colorScheme.labelOnColor,
+                        AppTab.entries.forEachIndexed { index, tab ->
+                            val badge = when (tab) {
+                                AppTab.Projects -> status.conflictCount.takeIf { it > 0 }
+                                AppTab.Activity -> status.pendingQueue.size.takeIf { it > 0 }
+                                else -> null
+                            }
+                            FloatingNavigationBarItem(
+                                selected = pagerState.currentPage == index,
+                                onClick = {
+                                    scope.launch { pagerState.animateScrollToPage(index) }
+                                },
+                                icon = tab.icon,
+                                label = tab.label,
+                                badge = badge,
                             )
                         }
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = if (status.portableMode) "便携版" else "标准版",
-                            style = COUITheme.textStyles.bodyXS,
-                            color = COUITheme.colorScheme.labelTertiary,
-                        )
                     }
-                },
+                }
+            },
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(COUITheme.colorScheme.backgroundWithCard)
+                    .then(if (shellBackdrop != null) Modifier.layerBackdrop(shellBackdrop) else Modifier),
             ) {
-                NavigationRailItem(
-                    selected = currentTab == AppTab.Projects,
-                    onClick = { currentTab = AppTab.Projects },
-                    icon = COUIIcons.Photos,
-                    label = AppTab.Projects.label,
-                    badge = status.conflictCount.takeIf { it > 0 },
-                )
-                NavigationRailItem(
-                    selected = currentTab == AppTab.Activity,
-                    onClick = { currentTab = AppTab.Activity },
-                    icon = COUIIcons.Recent,
-                    label = AppTab.Activity.label,
-                    badge = status.pendingQueue.size.takeIf { it > 0 },
-                )
-                NavigationRailItem(
-                    selected = currentTab == AppTab.Backups,
-                    onClick = { currentTab = AppTab.Backups },
-                    icon = COUIIcons.Backup,
-                    label = AppTab.Backups.label,
-                )
-                NavigationRailItem(
-                    selected = currentTab == AppTab.Settings,
-                    onClick = { currentTab = AppTab.Settings },
-                    icon = COUIIcons.Settings,
-                    label = AppTab.Settings.label,
-                )
-            }
+                CompositionLocalProvider(
+                    LocalHostBottomPadding provides (innerPadding.calculateBottomPadding() + 12.dp),
+                ) {
+                    HorizontalPager(
+                        state = pagerState,
+                        modifier = Modifier.fillMaxSize(),
+                        userScrollEnabled = false,
+                    ) { page ->
+                        when (AppTab.entries[page]) {
+                            AppTab.Projects -> ProjectsPage(
+                                status = status,
+                                busy = busy,
+                                errorBanner = errorBanner,
+                                onSyncNow = { triggerSync() },
+                                onTogglePause = {
+                                    scope.launch {
+                                        TauriBridge.setAutoSyncPaused(!status.autoSyncPaused)
+                                            .onSuccess {
+                                                status = it
+                                                localCfg = localCfg.copy(autoSyncPaused = it.autoSyncPaused)
+                                                snackbarHostState.showSnackbar(
+                                                    if (it.autoSyncPaused) "已暂停后台自动同步" else "已恢复后台自动同步",
+                                                )
+                                            }
+                                    }
+                                },
+                                onToggleAutoSync = { pid, enabled ->
+                                    scope.launch {
+                                        TauriBridge.setProjectAutoSync(pid, enabled)
+                                            .onSuccess { status = it }
+                                            .onFailure { snackbarHostState.showSnackbar("保存失败：${it.message}") }
+                                    }
+                                },
+                                onPush = { proj ->
+                                    scope.launch {
+                                        busy = true
+                                        TauriBridge.pushProject(proj.account, proj.projectId, false)
+                                            .onSuccess { msg ->
+                                                snackbarHostState.showSnackbar(msg)
+                                                refreshAll()
+                                            }
+                                            .onFailure { snackbarHostState.showSnackbar("推送失败：${it.message}") }
+                                        busy = false
+                                    }
+                                },
+                                onPull = { proj ->
+                                    scope.launch {
+                                        busy = true
+                                        TauriBridge.pullProject(proj.account, proj.projectId, false)
+                                            .onSuccess { msg ->
+                                                snackbarHostState.showSnackbar(msg)
+                                                refreshAll()
+                                            }
+                                            .onFailure { snackbarHostState.showSnackbar("拉取失败：${it.message}") }
+                                        busy = false
+                                    }
+                                },
+                                onResolveConflict = { proj, resolution ->
+                                    scope.launch {
+                                        busy = true
+                                        TauriBridge.resolveConflict(proj.account, proj.projectId, resolution)
+                                            .onSuccess { msg ->
+                                                snackbarHostState.showSnackbar(msg)
+                                                refreshAll()
+                                            }
+                                            .onFailure { snackbarHostState.showSnackbar("处理冲突失败：${it.message}") }
+                                        busy = false
+                                    }
+                                },
+                            )
 
-            Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                when (currentTab) {
-                    AppTab.Projects -> ProjectsPage(
-                        status = status,
-                        busy = busy,
-                        errorBanner = errorBanner,
-                        snackbarHostState = snackbarHostState,
-                        onSyncNow = {
-                            scope.launch {
-                                busy = true
-                                TauriBridge.triggerSyncNow()
-                                    .onSuccess {
-                                        status = it
-                                        snackbarHostState.showSnackbar("同步检查已完成")
-                                    }
-                                    .onFailure { snackbarHostState.showSnackbar("同步失败：${it.message}") }
-                                busy = false
-                            }
-                        },
-                        onTogglePause = {
-                            scope.launch {
-                                TauriBridge.setAutoSyncPaused(!status.autoSyncPaused)
-                                    .onSuccess {
-                                        status = it
-                                        localCfg = localCfg.copy(autoSyncPaused = it.autoSyncPaused)
-                                        snackbarHostState.showSnackbar(
-                                            if (it.autoSyncPaused) "已暂停后台自动同步" else "已恢复后台自动同步",
-                                        )
-                                    }
-                            }
-                        },
-                        onToggleAutoSync = { pid, enabled ->
-                            scope.launch {
-                                TauriBridge.setProjectAutoSync(pid, enabled)
-                                    .onSuccess { status = it }
-                                    .onFailure { snackbarHostState.showSnackbar("保存失败：${it.message}") }
-                            }
-                        },
-                        onPush = { proj ->
-                            scope.launch {
-                                busy = true
-                                TauriBridge.pushProject(proj.account, proj.projectId, false)
-                                    .onSuccess { msg ->
-                                        snackbarHostState.showSnackbar(msg)
-                                        refreshAll()
-                                    }
-                                    .onFailure { snackbarHostState.showSnackbar("推送失败：${it.message}") }
-                                busy = false
-                            }
-                        },
-                        onPull = { proj ->
-                            scope.launch {
-                                busy = true
-                                TauriBridge.pullProject(proj.account, proj.projectId, false)
-                                    .onSuccess { msg ->
-                                        snackbarHostState.showSnackbar(msg)
-                                        refreshAll()
-                                    }
-                                    .onFailure { snackbarHostState.showSnackbar("拉取失败：${it.message}") }
-                                busy = false
-                            }
-                        },
-                        onResolveConflict = { proj, resolution ->
-                            scope.launch {
-                                busy = true
-                                TauriBridge.resolveConflict(proj.account, proj.projectId, resolution)
-                                    .onSuccess { msg ->
-                                        snackbarHostState.showSnackbar(msg)
-                                        refreshAll()
-                                    }
-                                    .onFailure { snackbarHostState.showSnackbar("处理冲突失败：${it.message}") }
-                                busy = false
-                            }
-                        },
-                    )
+                            AppTab.Activity -> ActivityPage(
+                                status = status,
+                                onSyncNow = { triggerSync() },
+                            )
 
-                    AppTab.Activity -> ActivityPage(
-                        status = status,
-                        snackbarHostState = snackbarHostState,
-                        onSyncNow = {
-                            scope.launch {
-                                busy = true
-                                TauriBridge.triggerSyncNow().onSuccess { status = it }
-                                busy = false
-                            }
-                        },
-                    )
+                            AppTab.Backups -> BackupsPage(
+                                backups = status.backups,
+                                pixcakeRunning = status.pixcakeRunning,
+                                onRollback = { item ->
+                                    scope.launch {
+                                        busy = true
+                                        TauriBridge.rollbackBackup(item.journalDir)
+                                            .onSuccess { msg ->
+                                                snackbarHostState.showSnackbar(msg)
+                                                refreshAll()
+                                            }
+                                            .onFailure { snackbarHostState.showSnackbar("回滚失败：${it.message}") }
+                                        busy = false
+                                    }
+                                },
+                            )
 
-                    AppTab.Backups -> BackupsPage(
-                        backups = status.backups,
-                        pixcakeRunning = status.pixcakeRunning,
-                        snackbarHostState = snackbarHostState,
-                        onRollback = { item ->
-                            scope.launch {
-                                busy = true
-                                TauriBridge.rollbackBackup(item.journalDir)
-                                    .onSuccess { msg ->
-                                        snackbarHostState.showSnackbar(msg)
-                                        refreshAll()
+                            AppTab.Settings -> SettingsPage(
+                                status = status,
+                                localCfg = localCfg,
+                                hubCfg = hubCfg,
+                                mappingChecks = mappingChecks,
+                                onSave = { newLocal, newHub ->
+                                    scope.launch {
+                                        TauriBridge.saveConfigs(newLocal, newHub)
+                                            .onSuccess { saved ->
+                                                localCfg = saved.local
+                                                hubCfg = saved.hub
+                                                refreshAll()
+                                                snackbarHostState.showSnackbar("配置已保存并同步到 Sync Hub")
+                                            }
+                                            .onFailure { snackbarHostState.showSnackbar("保存失败：${it.message}") }
                                     }
-                                    .onFailure { snackbarHostState.showSnackbar("回滚失败：${it.message}") }
-                                busy = false
-                            }
-                        },
-                    )
-
-                    AppTab.Settings -> SettingsPage(
-                        status = status,
-                        localCfg = localCfg,
-                        hubCfg = hubCfg,
-                        mappingChecks = mappingChecks,
-                        snackbarHostState = snackbarHostState,
-                        onSave = { newLocal, newHub ->
-                            scope.launch {
-                                TauriBridge.saveConfigs(newLocal, newHub)
-                                    .onSuccess { saved ->
-                                        localCfg = saved.local
-                                        hubCfg = saved.hub
-                                        refreshAll()
-                                        snackbarHostState.showSnackbar("配置已保存并同步到 Sync Hub")
+                                },
+                                onAutoDetectMappings = {
+                                    scope.launch {
+                                        TauriBridge.autoDetectDefaultMappings()
+                                            .onSuccess { saved ->
+                                                localCfg = saved.local
+                                                hubCfg = saved.hub
+                                                refreshAll()
+                                                snackbarHostState.showSnackbar("已自动探测本机路径与卷映射")
+                                            }
+                                            .onFailure { snackbarHostState.showSnackbar("自动探测失败：${it.message}") }
                                     }
-                                    .onFailure { snackbarHostState.showSnackbar("保存失败：${it.message}") }
-                            }
-                        },
-                        onAutoDetectMappings = {
-                            scope.launch {
-                                TauriBridge.autoDetectDefaultMappings()
-                                    .onSuccess { saved ->
-                                        localCfg = saved.local
-                                        hubCfg = saved.hub
-                                        refreshAll()
-                                        snackbarHostState.showSnackbar("已自动探测本机路径与卷映射")
-                                    }
-                                    .onFailure { snackbarHostState.showSnackbar("自动探测失败：${it.message}") }
-                            }
-                        },
-                    )
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -374,7 +381,6 @@ private fun ProjectsPage(
     status: DaemonStatusSnapshot,
     busy: Boolean,
     errorBanner: String?,
-    snackbarHostState: SnackbarHostState,
     onSyncNow: () -> Unit,
     onTogglePause: () -> Unit,
     onToggleAutoSync: (Long, Boolean) -> Unit,
@@ -387,28 +393,21 @@ private fun ProjectsPage(
 
     CouiPage(
         title = "PixCake Sync",
-        subtitle = if (status.pixcakeRunning) {
-            "像素蛋糕运行中 · 写库操作自动排队"
-        } else if (status.autoSyncPaused) {
-            "后台同步已暂停"
-        } else {
-            "后台守护就绪 · ${status.currentOs}"
-        },
-        wide = isWideWindow(),
-        snackbarHostState = snackbarHostState,
+        topBarStyle = CouiTopBarStyle.SettingsHome,
         actions = {
+            TagView(
+                text = if (status.portableMode) "便携版 · ${status.currentOs}" else "标准版 · ${status.currentOs}",
+                colors = TagViewDefaults.tagViewColors(
+                    containerColor = colors.container4,
+                    contentColor = colors.labelSecondary,
+                ),
+            )
+            Spacer(Modifier.width(8.dp))
             IconButton(onClick = onTogglePause) {
                 Icon(
                     imageVector = if (status.autoSyncPaused) COUIIcons.Play else COUIIcons.Pause,
-                    contentDescription = null,
+                    contentDescription = if (status.autoSyncPaused) "恢复同步" else "暂停同步",
                     tint = colors.labelPrimary,
-                )
-            }
-            IconButton(onClick = onSyncNow, enabled = !busy) {
-                Icon(
-                    imageVector = COUIIcons.Refresh,
-                    contentDescription = null,
-                    tint = colors.primary,
                 )
             }
         },
@@ -459,42 +458,91 @@ private fun ProjectsPage(
         if (status.pixcakeRunning) {
             item(key = "running_tip") {
                 TopTips(
-                    text = "检测到像素蛋糕正在运行：为保护 SQLite 数据库安全，所有入库更新将自动暂存并在像素蛋糕退出后执行。",
+                    text = "像素蛋糕正在运行：为保护 SQLite 数据库安全，入库更新已自动排队，退出客户端后将立即应用。",
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                 )
             }
         }
 
         item(key = "overview_card") {
-            PreferenceCategory(title = "同步概览")
             Card(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 16.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    StatColumn("项目总数", status.projects.size.toString(), colors.labelPrimary)
-                    StatColumn(
-                        "已开启自动同步",
-                        status.projects.count { it.autoSync }.toString(),
-                        colors.primary,
+                Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp)) {
+                    val (dotColor, statusTitle) = when {
+                        status.conflictCount > 0 -> colors.error to "存在 ${status.conflictCount} 个双端冲突待处理"
+                        status.pixcakeRunning -> colors.orange to "像素蛋糕运行中 · 写库操作自动排队"
+                        status.autoSyncPaused -> colors.labelTertiary to "后台自动同步已暂停"
+                        busy -> colors.primary to "正在扫描并同步项目…"
+                        else -> colors.success to "后台守护运行中 · 安全就绪"
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(dotColor),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = statusTitle,
+                                style = COUITheme.textStyles.bodyM,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.labelPrimary,
+                            )
+                        }
+                        if (status.lastScanUtc != null) {
+                            Text(
+                                text = status.lastScanUtc.take(19).replace('T', ' '),
+                                style = COUITheme.textStyles.bodyXS,
+                                color = colors.labelTertiary,
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(0.5.dp)
+                            .background(colors.divider),
                     )
-                    StatColumn(
-                        "待退出应用",
-                        status.pendingQueue.size.toString(),
-                        if (status.pendingQueue.isNotEmpty()) colors.orange else colors.labelSecondary,
-                    )
-                    StatColumn(
-                        "冲突待决",
-                        status.conflictCount.toString(),
-                        if (status.conflictCount > 0) colors.error else colors.success,
-                    )
+                    Spacer(Modifier.height(14.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        StatColumn("本地/仓项目", status.projects.size.toString(), colors.labelPrimary)
+                        StatDivider()
+                        StatColumn(
+                            "自动同步",
+                            status.projects.count { it.autoSync }.toString(),
+                            colors.primary,
+                        )
+                        StatDivider()
+                        StatColumn(
+                            "待退出应用",
+                            status.pendingQueue.size.toString(),
+                            if (status.pendingQueue.isNotEmpty()) colors.orange else colors.labelSecondary,
+                        )
+                        StatDivider()
+                        StatColumn(
+                            "冲突",
+                            status.conflictCount.toString(),
+                            if (status.conflictCount > 0) colors.error else colors.success,
+                        )
+                    }
                 }
             }
         }
 
         item(key = "projects_header") {
-            PreferenceCategory(title = "本地与同步仓项目")
+            PreferenceCategory(title = "项目列表（${status.projects.size}）")
         }
 
         if (status.projects.isEmpty()) {
@@ -502,15 +550,18 @@ private fun ProjectsPage(
                 Card(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp)) {
                     EmptyState(
                         title = "暂无可同步的本地项目",
-                        subtitle = "请检查「设置」中的像素蛋糕数据目录与 Sync Hub 同步仓路径",
+                        subtitle = "请前往「设置」确认像素蛋糕数据目录与 Sync Hub 同步仓路径",
                         actionText = "立即刷新",
                         onActionClick = onSyncNow,
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 28.dp),
                     )
                 }
             }
         } else {
-            items(count = status.projects.size, key = { "${status.projects[it].account}_${status.projects[it].projectId}" }) { idx ->
+            items(
+                count = status.projects.size,
+                key = { "${status.projects[it].account}_${status.projects[it].projectId}" },
+            ) { idx ->
                 val proj = status.projects[idx]
                 ProjectCard(
                     proj = proj,
@@ -527,6 +578,16 @@ private fun ProjectsPage(
 }
 
 @Composable
+private fun StatDivider() {
+    Box(
+        modifier = Modifier
+            .width(0.5.dp)
+            .height(28.dp)
+            .background(COUITheme.colorScheme.divider),
+    )
+}
+
+@Composable
 private fun StatColumn(label: String, value: String, valueColor: Color) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text(
@@ -538,7 +599,7 @@ private fun StatColumn(label: String, value: String, valueColor: Color) {
         Spacer(Modifier.height(2.dp))
         Text(
             text = label,
-            style = COUITheme.textStyles.bodyS,
+            style = COUITheme.textStyles.bodyXS,
             color = COUITheme.colorScheme.labelSecondary,
         )
     }
@@ -560,26 +621,28 @@ private fun ProjectCard(
         "local_ahead" -> Triple("本机较新", colors.primary.copy(alpha = 0.14f), colors.primary)
         "remote_ahead" -> Triple("对端较新", colors.orange.copy(alpha = 0.14f), colors.orange)
         "pending_apply" -> Triple("待退出应用", colors.orange.copy(alpha = 0.14f), colors.orange)
-        "local_only" -> Triple("仅本机", colors.containerSolid, colors.labelSecondary)
-        "remote_only" -> Triple("仅同步仓", colors.primary.copy(alpha = 0.14f), colors.primary)
+        "local_only" -> Triple("仅本机", colors.container4, colors.labelSecondary)
+        "remote_only" -> Triple("同步仓新项目", colors.primary.copy(alpha = 0.14f), colors.primary)
         "conflict" -> Triple("双端冲突", colors.error.copy(alpha = 0.14f), colors.error)
         else -> Triple("库缺失", colors.error.copy(alpha = 0.14f), colors.error)
     }
 
     Card(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 12.dp)) {
-        Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
+        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = proj.name.ifBlank { "项目 ${proj.projectId}" },
                             style = COUITheme.textStyles.bodyL,
                             fontWeight = FontWeight.Medium,
                             color = colors.labelPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Spacer(Modifier.width(8.dp))
                         TagView(
@@ -596,36 +659,39 @@ private fun ProjectCard(
                         style = COUITheme.textStyles.bodyS,
                         color = colors.labelSecondary,
                     )
-                    if (proj.statusDetail.isNotBlank()) {
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = proj.statusDetail,
-                            style = COUITheme.textStyles.bodyXS,
-                            color = colors.labelTertiary,
-                        )
-                    }
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "自动",
+                        style = COUITheme.textStyles.bodyXS,
+                        color = colors.labelTertiary,
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Switch(
+                        checked = proj.autoSync,
+                        onCheckedChange = onToggleAutoSync,
+                    )
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TextButton(
-                    text = if (proj.autoSync) "自动同步：开" else "自动同步：关",
-                    onClick = { onToggleAutoSync(!proj.autoSync) },
-                    colors = if (proj.autoSync) {
-                        ButtonDefaults.textButtonColorsPrimary()
-                    } else {
-                        ButtonDefaults.textButtonColors()
-                    },
-                    minHeight = 34.dp,
-                    insideMargin = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+            if (proj.statusDetail.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = proj.statusDetail,
+                    style = COUITheme.textStyles.bodyXS,
+                    color = colors.labelTertiary,
                 )
+            }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val showActions = proj.status == "conflict" || proj.hasLocal || proj.hasRemote
+            if (showActions) {
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     if (proj.status == "conflict") {
                         TextButton(
                             text = "处理冲突",
@@ -633,22 +699,27 @@ private fun ProjectCard(
                             enabled = !busy,
                             colors = ButtonDefaults.textButtonColorsPrimary(),
                             minHeight = 34.dp,
-                            insideMargin = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            insideMargin = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                         )
                     } else {
                         if (proj.hasLocal && proj.status != "missing_local_db") {
                             TextButton(
-                                text = "推送",
+                                text = if (proj.status == "local_ahead") "推送更新" else "推送到同步仓",
                                 onClick = onPush,
                                 enabled = !busy && !pixcakeRunning,
-                                colors = ButtonDefaults.textButtonColors(),
+                                colors = if (proj.status == "local_ahead") {
+                                    ButtonDefaults.textButtonColorsPrimary()
+                                } else {
+                                    ButtonDefaults.textButtonColors()
+                                },
                                 minHeight = 34.dp,
-                                insideMargin = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                insideMargin = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                             )
                         }
                         if (proj.hasRemote) {
+                            Spacer(Modifier.width(8.dp))
                             TextButton(
-                                text = "拉取导入",
+                                text = if (proj.hasLocal) "拉取更新" else "导入本机",
                                 onClick = onPull,
                                 enabled = !busy && !pixcakeRunning,
                                 colors = if (proj.status == "remote_ahead" || proj.status == "remote_only") {
@@ -657,7 +728,7 @@ private fun ProjectCard(
                                     ButtonDefaults.textButtonColors()
                                 },
                                 minHeight = 34.dp,
-                                insideMargin = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                insideMargin = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                             )
                         }
                     }
@@ -670,18 +741,15 @@ private fun ProjectCard(
 @Composable
 private fun ActivityPage(
     status: DaemonStatusSnapshot,
-    snackbarHostState: SnackbarHostState,
     onSyncNow: () -> Unit,
 ) {
     val colors = COUITheme.colorScheme
     CouiPage(
         title = "动态与队列",
-        subtitle = "实时守护状态与同步日志",
-        wide = isWideWindow(),
-        snackbarHostState = snackbarHostState,
+        topBarStyle = CouiTopBarStyle.SettingsHome,
         actions = {
             IconButton(onClick = onSyncNow) {
-                Icon(COUIIcons.Refresh, contentDescription = null, tint = colors.primary)
+                Icon(COUIIcons.Refresh, contentDescription = "刷新", tint = colors.primary)
             }
         },
     ) {
@@ -762,10 +830,24 @@ private fun ActivityPage(
                 } else {
                     CardListGroup {
                         status.recentLogs.take(30).forEach { log ->
+                            val dot = when (log.level) {
+                                "success" -> colors.success
+                                "error" -> colors.error
+                                "warn" -> colors.orange
+                                else -> colors.primary
+                            }
                             item {
                                 BasicComponent(
                                     title = log.message,
-                                    summary = "${log.timestampUtc.take(19).replace('T', ' ')} · ${log.level.uppercase()}",
+                                    summary = log.timestampUtc.take(19).replace('T', ' '),
+                                    startAction = {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(8.dp)
+                                                .clip(CircleShape)
+                                                .background(dot),
+                                        )
+                                    },
                                 )
                             }
                         }
@@ -780,7 +862,6 @@ private fun ActivityPage(
 private fun BackupsPage(
     backups: List<BackupSummary>,
     pixcakeRunning: Boolean,
-    snackbarHostState: SnackbarHostState,
     onRollback: (BackupSummary) -> Unit,
 ) {
     var rollbackTarget by remember { mutableStateOf<BackupSummary?>(null) }
@@ -788,9 +869,7 @@ private fun BackupsPage(
 
     CouiPage(
         title = "备份与回滚",
-        subtitle = "每次导入或更新前自动保留一致性 SQLite 备份",
-        wide = isWideWindow(),
-        snackbarHostState = snackbarHostState,
+        topBarStyle = CouiTopBarStyle.SettingsHome,
         overlays = {
             val target = rollbackTarget
             val blur = panelBlur(MaterialBlurDefaults::dialog)
@@ -828,8 +907,8 @@ private fun BackupsPage(
                 Card(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp)) {
                     EmptyState(
                         title = "暂无导入或更新备份记录",
-                        subtitle = "执行任意一次同步导入后，一致性备份会自动出现在这里",
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                        subtitle = "执行任意一次同步导入后，一致性 SQLite 备份会自动保存在此处",
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 28.dp),
                     )
                 }
             }
@@ -844,7 +923,7 @@ private fun BackupsPage(
                             item {
                                 BasicComponent(
                                     title = "${st.projectName} (${st.projectId})",
-                                    summary = "${st.createdUtc.take(19).replace('T', ' ')} · 类型：${if (st.mode == "update") "更新覆盖" else "新建导入"} · 状态：${st.status}",
+                                    summary = "${st.createdUtc.take(19).replace('T', ' ')} · ${if (st.mode == "update") "更新覆盖" else "新建导入"} · ${st.status}",
                                     startAction = {
                                         Icon(
                                             imageVector = COUIIcons.Undo,
@@ -887,7 +966,6 @@ private fun SettingsPage(
     localCfg: LocalConfig,
     hubCfg: HubConfig,
     mappingChecks: Map<String, MappingCheckResult>,
-    snackbarHostState: SnackbarHostState,
     onSave: (LocalConfig, HubConfig) -> Unit,
     onAutoDetectMappings: () -> Unit,
 ) {
@@ -912,13 +990,10 @@ private fun SettingsPage(
     val selectedThemeIdx = themeValues.indexOf(localCfg.themeMode).coerceAtLeast(0)
 
     CouiPage(
-        title = "双系统同步设置",
-        subtitle = "同步仓与映射规则自动双端共享",
-        wide = isWideWindow(),
-        snackbarHostState = snackbarHostState,
+        title = "双系统设置",
+        topBarStyle = CouiTopBarStyle.SettingsHome,
         overlays = {
             val blur = panelBlur(MaterialBlurDefaults::dialog)
-            // Edit path dialog
             OverlayDialog(
                 show = editingPathKind != null,
                 title = when (editingPathKind) {
@@ -957,7 +1032,6 @@ private fun SettingsPage(
                 )
             }
 
-            // Add mapping rule dialog
             OverlayDialog(
                 show = showAddMapping,
                 title = "新增双向路径映射",
@@ -1066,12 +1140,18 @@ private fun SettingsPage(
                                 endActions = {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         if (check != null) {
-                                            Text(
+                                            TagView(
                                                 text = if (check.reachable) "可达" else "未挂载",
-                                                style = COUITheme.textStyles.bodyS,
-                                                color = if (check.reachable) colors.success else colors.orange,
+                                                colors = TagViewDefaults.tagViewColors(
+                                                    containerColor = if (check.reachable) {
+                                                        colors.success.copy(alpha = 0.14f)
+                                                    } else {
+                                                        colors.orange.copy(alpha = 0.14f)
+                                                    },
+                                                    contentColor = if (check.reachable) colors.success else colors.orange,
+                                                ),
                                             )
-                                            Spacer(Modifier.width(8.dp))
+                                            Spacer(Modifier.width(6.dp))
                                         }
                                         IconButton(
                                             onClick = {
@@ -1173,9 +1253,9 @@ private fun SettingsPage(
                         BasicComponent(
                             title = "当前运行模式",
                             summary = if (status.portableMode) {
-                                "便携模式：配置和回滚记录均保存在 ${status.appDir}，可直接拷走随身使用"
+                                "便携模式：配置和回滚记录均保存在 ${status.appDir}"
                             } else {
-                                "标准模式：如需便携版，在程序同级目录新建 portable 文件夹或 portable.flag 即可自动切换"
+                                "标准模式：在程序同级新建 portable 文件夹即可切换为便携版"
                             },
                             endActions = {
                                 Text(

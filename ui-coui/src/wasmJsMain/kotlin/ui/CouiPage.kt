@@ -11,8 +11,10 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
@@ -20,6 +22,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,6 +61,9 @@ import io.github.suqi8.coui.kmp.utils.overScrollVertical
 import io.github.suqi8.coui.kmp.utils.rememberCOUIFlingBehavior
 import io.github.suqi8.coui.kmp.utils.scrollEndHaptic
 
+/** Bottom clearance reserved by the outer shell's floating navigation bar. */
+val LocalHostBottomPadding = compositionLocalOf { 0.dp }
+
 enum class CouiTopBarStyle {
     Large,
     Small,
@@ -83,7 +89,7 @@ fun isWideWindow(): Boolean {
     return with(LocalDensity.current) {
         val width = size.width.toDp()
         val height = size.height.toDp()
-        width >= 720.dp || (width >= 600.dp && height < width)
+        width >= 840.dp || (width >= 600.dp && height < width)
     }
 }
 
@@ -104,6 +110,7 @@ fun CouiPageScaffold(
     val scrollBehavior = COUIScrollBehavior()
     val materialBackdrop = rememberMaterialBackdropProvider(backdrop)
     val popupBlur = rememberPopupMaterialBlur(backdrop)
+    val hostBottom = LocalHostBottomPadding.current
     Scaffold(
         modifier = modifier,
         topBar = {
@@ -127,7 +134,9 @@ fun CouiPageScaffold(
         snackbarHost = { if (snackbarHostState != null) SnackbarHost(state = snackbarHostState) },
     ) { innerPadding ->
         val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-        val padding = remember(innerPadding, navBottom) { PageContentPadding(innerPadding, navBottom) }
+        val padding = remember(innerPadding, navBottom, hostBottom) {
+            PageContentPadding(innerPadding, max(navBottom, hostBottom))
+        }
         val scope = remember(padding, scrollBehavior, backdrop) {
             CouiPageContentScope(padding, scrollBehavior, backdrop)
         }
@@ -145,12 +154,17 @@ fun CouiPageScaffold(
 @Stable
 private class PageContentPadding(
     private val innerPadding: PaddingValues,
-    private val navBottom: Dp,
+    private val extraBottom: Dp,
 ) : PaddingValues {
-    override fun calculateLeftPadding(layoutDirection: LayoutDirection): Dp = innerPadding.calculateLeftPadding(layoutDirection)
-    override fun calculateTopPadding(): Dp = innerPadding.calculateTopPadding() + 12.dp
-    override fun calculateRightPadding(layoutDirection: LayoutDirection): Dp = innerPadding.calculateRightPadding(layoutDirection)
-    override fun calculateBottomPadding(): Dp = max(innerPadding.calculateBottomPadding(), navBottom)
+    override fun calculateLeftPadding(layoutDirection: LayoutDirection): Dp =
+        innerPadding.calculateLeftPadding(layoutDirection)
+
+    override fun calculateTopPadding(): Dp = innerPadding.calculateTopPadding() + 8.dp
+
+    override fun calculateRightPadding(layoutDirection: LayoutDirection): Dp =
+        innerPadding.calculateRightPadding(layoutDirection)
+
+    override fun calculateBottomPadding(): Dp = max(innerPadding.calculateBottomPadding(), extraBottom)
 }
 
 @Composable
@@ -180,12 +194,16 @@ fun CouiPage(
         Box(Modifier.fillMaxSize()) {
             LazyColumn(
                 state = listState,
-                modifier = Modifier.couiPageScroll(scope),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .widthIn(max = 780.dp)
+                    .couiPageScroll(scope),
                 contentPadding = scope.contentPadding,
                 flingBehavior = rememberCOUIFlingBehavior(),
             ) {
                 content()
-                item(key = "coui_page_tail") { Spacer(Modifier.height(32.dp)) }
+                item(key = "coui_page_tail") { Spacer(Modifier.height(28.dp)) }
             }
             VerticalScrollBar(
                 adapter = rememberScrollBarAdapter(listState),
@@ -254,10 +272,10 @@ fun CouiPageTopBar(
             subtitle = subtitle,
             color = barColor,
             scrollBehavior = scrollBehavior,
-            expandedHeight = if (home) 116.dp else TopAppBarDefaults.ExpandedHeight,
-            largeTitleFontSize = if (home) 40.sp else TopAppBarDefaults.largeTitleFontSize(),
+            expandedHeight = if (home) 108.dp else TopAppBarDefaults.ExpandedHeight,
+            largeTitleFontSize = if (home) 34.sp else TopAppBarDefaults.largeTitleFontSize(),
             titlePadding = if (home) 24.dp else Dp.Unspecified,
-            largeTitleBottomMargin = if (home) 18.dp else Dp.Unspecified,
+            largeTitleBottomMargin = if (home) 14.dp else Dp.Unspecified,
             glow = glow,
             navigationIcon = navigationIcon,
             actions = actions,
