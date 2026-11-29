@@ -6,6 +6,9 @@ import kotlinx.coroutines.await
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonObject
@@ -80,6 +83,48 @@ object TauriBridge {
         buildJsonObject {
             put("projectId", projectId)
             put("enabled", enabled)
+        },
+    )
+
+    suspend fun batchSetProjectAutoSync(projectIds: List<Long>, enabled: Boolean): Result<DaemonStatusSnapshot> = call(
+        "batch_set_project_auto_sync",
+        buildJsonObject {
+            put("projectIds", buildJsonArray { projectIds.forEach { add(it) } })
+            put("enabled", enabled)
+        },
+    )
+
+    suspend fun batchPushProjects(items: List<Pair<String, Long>>): Result<String> = call(
+        "batch_push_projects",
+        buildJsonObject {
+            put(
+                "items",
+                buildJsonArray {
+                    items.forEach { (account, projectId) ->
+                        addJsonObject {
+                            put("account", account)
+                            put("projectId", projectId)
+                        }
+                    }
+                },
+            )
+        },
+    )
+
+    suspend fun batchPullProjects(items: List<Pair<String, Long>>): Result<String> = call(
+        "batch_pull_projects",
+        buildJsonObject {
+            put(
+                "items",
+                buildJsonArray {
+                    items.forEach { (account, projectId) ->
+                        addJsonObject {
+                            put("account", account)
+                            put("projectId", projectId)
+                        }
+                    }
+                },
+            )
         },
     )
 

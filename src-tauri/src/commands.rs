@@ -35,6 +35,13 @@ pub struct MappingCheckResult {
     pub checked_path: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRef {
+    pub account: String,
+    pub project_id: i64,
+}
+
 #[tauri::command]
 pub fn get_status(state: State<'_, AppState>) -> Result<DaemonStatusSnapshot, String> {
     state
@@ -159,6 +166,174 @@ pub fn set_project_auto_sync(
         .service
         .get_status_snapshot()
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn batch_set_project_auto_sync(
+    state: State<'_, AppState>,
+    project_ids: Vec<i64>,
+    enabled: bool,
+) -> Result<DaemonStatusSnapshot, String> {
+    if project_ids.is_empty() {
+        return Err("请先选择至少一个项目".to_string());
+    }
+    let local = load_local_config(&state.service.paths).map_err(|e| e.to_string())?;
+    let hub_dir = PathBuf::from(&local.sync_hub_dir);
+    let mut hub = load_hub_config(&hub_dir).map_err(|e| e.to_string())?;
+    let mut unique_ids = project_ids;
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+    for pid in &unique_ids {
+        hub.set_project_auto_sync(*pid, enabled);
+    }
+    hub.updated_by = local.device_name.clone();
+    save_hub_config(&hub_dir, &hub).map_err(|e| e.to_string())?;
+    state.service.log(
+        "info",
+        format!(
+            "已批量{} {} 个项目的自动同步",
+            if enabled { "开启" } else { "关闭" },
+            unique_ids.len()
+        ),
+    );
+    state
+        .service
+        .get_status_snapshot()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn batch_push_projects(
+    state: State<'_, AppState>,
+    items: Vec<ProjectRef>,
+) -> Result<String, String> {
+    if items.is_empty() {
+        return Err("请先选择至少一个项目".to_string());
+    }
+    pixcake_core::process::ensure_pixcake_closed().map_err(|e| e.to_string())?;
+    let (local, hub) = state.service.load_configs().map_err(|e| e.to_string())?;
+    let mut ok_count = 0usize;
+    let mut err_count = 0usize;
+    let mut first_err: Option<String> = None;
+
+    for item in items {
+        match push_project_to_hub(
+            &state.service.paths,
+            &local,
+            &hub,
+            &item.account,
+            item.project_id,
+            false,
+        ) {
+            Ok(head) => {
+                ok_count += 1;
+                state.service.log(
+                    "success",
+                    format!(
+                        "批量推送成功：「{}」({}) → {}",
+                        head.project_name, item.project_id, head.rev_id
+                    ),
+                );
+            }
+            Err(e) => {
+                err_count += 1;
+                let detail = e.to_string();
+                if first_err.is_none() {
+                    first_err = Some(detail.clone());
+                }
+                state.service.log(
+                    "warn",
+                    format!("批量推送跳过项目 {}：{}", item.project_id, detail),
+                );
+            }
+        }
+    }
+
+    if ok_count == 0 && err_count > 0 {
+        return Err(format!(
+            "批量推送未完成（{} 个失败）：{}",
+            err_count,
+            first_err.unwrap_or_default()
+        ));
+    }
+    let summary = if err_count == 0 {
+        format!("批量推送完成：成功 {} 个项目", ok_count)
+    } else {
+        format!("批量推送完成：成功 {} 个，跳过/失败 {} 个", ok_count, err_count)
+    };
+    state.service.log("info", &summary);
+    Ok(summary)
+}
+
+#[tauri::command]
+pub fn batch_pull_projects(
+    state: State<'_, AppState>,
+    items: Vec<ProjectRef>,
+) -> Result<String, String> {
+    if items.is_empty() {
+        return Err("请先选择至少一个项目".to_string());
+    }
+    pixcake_core::process::ensure_pixcake_closed().map_err(|e| e.to_string())?;
+    let (local, hub) = state.service.load_configs().map_err(|e| e.to_string())?;
+    let mut applied_count = 0usize;
+    let mut unchanged_count = 0usize;
+    let mut err_count = 0usize;
+    let mut first_err: Option<String> = None;
+
+    for item in items {
+        match pull_project_from_hub(
+            &state.service.paths,
+            &local,
+            &hub,
+            &item.account,
+            item.project_id,
+            false,
+            false,
+            false,
+        ) {
+            Ok(outcome) => {
+                if outcome.applied {
+                    applied_count += 1;
+                    state.service.log(
+                        "success",
+                        format!(
+                            "批量拉取成功：「{}」({}) 已更新到本机",
+                            outcome.report.project_name, item.project_id
+                        ),
+                    );
+                } else {
+                    unchanged_count += 1;
+                }
+            }
+            Err(e) => {
+                err_count += 1;
+                let detail = e.to_string();
+                if first_err.is_none() {
+                    first_err = Some(detail.clone());
+                }
+                state.service.log(
+                    "warn",
+                    format!("批量拉取跳过项目 {}：{}", item.project_id, detail),
+                );
+            }
+        }
+    }
+
+    if applied_count == 0 && unchanged_count == 0 && err_count > 0 {
+        return Err(format!(
+            "批量拉取未完成（{} 个失败）：{}",
+            err_count,
+            first_err.unwrap_or_default()
+        ));
+    }
+    let summary = match (applied_count, unchanged_count, err_count) {
+        (a, 0, 0) => format!("批量拉取完成：已导入/更新 {} 个项目", a),
+        (0, u, 0) => format!("所选 {} 个项目均已是最新", u),
+        (a, u, 0) => format!("批量拉取完成：更新 {} 个，已是最新 {} 个", a, u),
+        (a, u, e) => format!("批量拉取完成：更新 {} 个，最新 {} 个，跳过/失败 {} 个", a, u, e),
+    };
+    state.service.log("info", &summary);
+    Ok(summary)
 }
 
 #[tauri::command]

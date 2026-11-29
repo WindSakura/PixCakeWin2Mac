@@ -1,5 +1,6 @@
 package ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,7 +29,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -37,8 +40,12 @@ import bridge.TauriBridge
 import io.github.suqi8.coui.kmp.basic.BasicComponent
 import io.github.suqi8.coui.kmp.basic.ButtonDefaults
 import io.github.suqi8.coui.kmp.basic.Card
+import io.github.suqi8.coui.kmp.basic.CardDefaults
 import io.github.suqi8.coui.kmp.basic.CardListGroup
+import io.github.suqi8.coui.kmp.basic.Checkbox
 import io.github.suqi8.coui.kmp.basic.EmptyState
+import io.github.suqi8.coui.kmp.basic.FloatingEditToolbar
+import io.github.suqi8.coui.kmp.basic.FloatingEditToolbarItem
 import io.github.suqi8.coui.kmp.basic.FloatingNavigationBar
 import io.github.suqi8.coui.kmp.basic.FloatingNavigationBarItem
 import io.github.suqi8.coui.kmp.basic.Icon
@@ -59,15 +66,20 @@ import io.github.suqi8.coui.kmp.effect.LocalMaterialBackdrop
 import io.github.suqi8.coui.kmp.icon.COUIIcons
 import io.github.suqi8.coui.kmp.icon.extended.Add
 import io.github.suqi8.coui.kmp.icon.extended.Backup
+import io.github.suqi8.coui.kmp.icon.extended.Close
 import io.github.suqi8.coui.kmp.icon.extended.Delete
+import io.github.suqi8.coui.kmp.icon.extended.Download
 import io.github.suqi8.coui.kmp.icon.extended.Folder
+import io.github.suqi8.coui.kmp.icon.extended.Ok
 import io.github.suqi8.coui.kmp.icon.extended.Pause
 import io.github.suqi8.coui.kmp.icon.extended.Photos
 import io.github.suqi8.coui.kmp.icon.extended.Play
 import io.github.suqi8.coui.kmp.icon.extended.Recent
 import io.github.suqi8.coui.kmp.icon.extended.Refresh
+import io.github.suqi8.coui.kmp.icon.extended.SelectAll
 import io.github.suqi8.coui.kmp.icon.extended.Settings
 import io.github.suqi8.coui.kmp.icon.extended.Undo
+import io.github.suqi8.coui.kmp.icon.extended.UploadCloud
 import io.github.suqi8.coui.kmp.layout.DialogButtonBar
 import io.github.suqi8.coui.kmp.layout.DialogButtonBarAction
 import io.github.suqi8.coui.kmp.layout.DialogDefaults
@@ -124,6 +136,8 @@ private fun textStylesWithFont(fontFamily: FontFamily?): TextStyles {
     )
 }
 
+private fun projectSelectionKey(proj: SyncedProjectView): String = "${proj.account}:${proj.projectId}"
+
 @Composable
 fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
     var status by remember { mutableStateOf(DaemonStatusSnapshot()) }
@@ -132,10 +146,46 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
     var mappingChecks by remember { mutableStateOf<Map<String, MappingCheckResult>>(emptyMap()) }
     var busy by remember { mutableStateOf(false) }
     var errorBanner by remember { mutableStateOf<String?>(null) }
+    var selectionMode by remember { mutableStateOf(false) }
+    var selectedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     val pagerState = rememberPagerState(pageCount = { AppTab.entries.size })
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+
+    fun exitSelectionMode() {
+        selectionMode = false
+        selectedKeys = emptySet()
+    }
+
+    LaunchedEffect(pagerState.currentPage) {
+        if (pagerState.currentPage != AppTab.Projects.ordinal && selectionMode) {
+            exitSelectionMode()
+        }
+    }
+
+    LaunchedEffect(status.projects) {
+        if (selectedKeys.isNotEmpty()) {
+            val valid = status.projects.mapTo(HashSet()) { projectSelectionKey(it) }
+            val pruned = selectedKeys.intersect(valid)
+            if (pruned.size != selectedKeys.size) {
+                selectedKeys = pruned
+            }
+        }
+        if (status.projects.isEmpty() && selectionMode) {
+            exitSelectionMode()
+        }
+    }
+
+    val selectedProjects = remember(status.projects, selectedKeys) {
+        status.projects.filter { projectSelectionKey(it) in selectedKeys }
+    }
+    val pushableSelected = remember(selectedProjects) {
+        selectedProjects.filter { it.hasLocal && it.status != "missing_local_db" && it.status != "conflict" }
+    }
+    val pullableSelected = remember(selectedProjects) {
+        selectedProjects.filter { it.hasRemote && it.status != "conflict" }
+    }
 
     suspend fun refreshAll() {
         TauriBridge.getStatus()
@@ -195,44 +245,133 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
             snackbarHost = { SnackbarHost(state = snackbarHostState) },
             bottomBar = {
                 CompositionLocalProvider(LocalMaterialBackdrop provides barMaterialBackdrop) {
-                    FloatingNavigationBar(
-                        expansionVisible = true,
-                        expansion = {
-                            Box(
-                                modifier = Modifier.size(56.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                IconButton(
-                                    onClick = { triggerSync() },
-                                    enabled = !busy,
-                                    backgroundColor = COUITheme.colorScheme.primary,
-                                    cornerRadius = 28.dp,
-                                    minWidth = 56.dp,
-                                    minHeight = 56.dp,
-                                ) {
-                                    Icon(
-                                        imageVector = COUIIcons.Refresh,
-                                        contentDescription = "立即同步",
-                                        tint = COUITheme.colorScheme.labelOnColor,
-                                    )
-                                }
-                            }
-                        },
+                    Box(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.BottomCenter,
                     ) {
-                        AppTab.entries.forEachIndexed { index, tab ->
-                            val badge = when (tab) {
-                                AppTab.Projects -> status.conflictCount.takeIf { it > 0 }
-                                AppTab.Activity -> status.pendingQueue.size.takeIf { it > 0 }
-                                else -> null
+                        FloatingNavigationBar(
+                            visible = !selectionMode,
+                            expansionVisible = !selectionMode,
+                            expansion = {
+                                Box(
+                                    modifier = Modifier.size(56.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    IconButton(
+                                        onClick = { triggerSync() },
+                                        enabled = !busy,
+                                        backgroundColor = COUITheme.colorScheme.primary,
+                                        cornerRadius = 28.dp,
+                                        minWidth = 56.dp,
+                                        minHeight = 56.dp,
+                                    ) {
+                                        Icon(
+                                            imageVector = COUIIcons.Refresh,
+                                            contentDescription = "立即同步",
+                                            tint = COUITheme.colorScheme.labelOnColor,
+                                        )
+                                    }
+                                }
+                            },
+                        ) {
+                            AppTab.entries.forEachIndexed { index, tab ->
+                                val badge = when (tab) {
+                                    AppTab.Projects -> status.conflictCount.takeIf { it > 0 }
+                                    AppTab.Activity -> status.pendingQueue.size.takeIf { it > 0 }
+                                    else -> null
+                                }
+                                FloatingNavigationBarItem(
+                                    selected = pagerState.currentPage == index,
+                                    onClick = {
+                                        scope.launch { pagerState.animateScrollToPage(index) }
+                                    },
+                                    icon = tab.icon,
+                                    label = tab.label,
+                                    badge = badge,
+                                )
                             }
-                            FloatingNavigationBarItem(
-                                selected = pagerState.currentPage == index,
+                        }
+
+                        FloatingEditToolbar(visible = selectionMode) {
+                            FloatingEditToolbarItem(
                                 onClick = {
-                                    scope.launch { pagerState.animateScrollToPage(index) }
+                                    val ids = selectedProjects.map { it.projectId }
+                                    if (ids.isEmpty() || busy) return@FloatingEditToolbarItem
+                                    scope.launch {
+                                        busy = true
+                                        TauriBridge.batchSetProjectAutoSync(ids, true)
+                                            .onSuccess {
+                                                status = it
+                                                exitSelectionMode()
+                                                snackbarHostState.showSnackbar("已批量开启 ${ids.size} 个项目的自动同步")
+                                            }
+                                            .onFailure { snackbarHostState.showSnackbar("批量设置失败：${it.message}") }
+                                        busy = false
+                                    }
                                 },
-                                icon = tab.icon,
-                                label = tab.label,
-                                badge = badge,
+                                icon = COUIIcons.Ok,
+                                label = "开启自动",
+                                enabled = !busy && selectedProjects.isNotEmpty(),
+                            )
+                            FloatingEditToolbarItem(
+                                onClick = {
+                                    val ids = selectedProjects.map { it.projectId }
+                                    if (ids.isEmpty() || busy) return@FloatingEditToolbarItem
+                                    scope.launch {
+                                        busy = true
+                                        TauriBridge.batchSetProjectAutoSync(ids, false)
+                                            .onSuccess {
+                                                status = it
+                                                exitSelectionMode()
+                                                snackbarHostState.showSnackbar("已批量关闭 ${ids.size} 个项目的自动同步")
+                                            }
+                                            .onFailure { snackbarHostState.showSnackbar("批量设置失败：${it.message}") }
+                                        busy = false
+                                    }
+                                },
+                                icon = COUIIcons.Pause,
+                                label = "关闭自动",
+                                enabled = !busy && selectedProjects.isNotEmpty(),
+                            )
+                            FloatingEditToolbarItem(
+                                onClick = {
+                                    val refs = pushableSelected.map { it.account to it.projectId }
+                                    if (refs.isEmpty() || busy) return@FloatingEditToolbarItem
+                                    scope.launch {
+                                        busy = true
+                                        TauriBridge.batchPushProjects(refs)
+                                            .onSuccess { msg ->
+                                                exitSelectionMode()
+                                                snackbarHostState.showSnackbar(msg)
+                                                refreshAll()
+                                            }
+                                            .onFailure { snackbarHostState.showSnackbar("批量推送失败：${it.message}") }
+                                        busy = false
+                                    }
+                                },
+                                icon = COUIIcons.UploadCloud,
+                                label = "批量推送",
+                                enabled = !busy && !status.pixcakeRunning && pushableSelected.isNotEmpty(),
+                            )
+                            FloatingEditToolbarItem(
+                                onClick = {
+                                    val refs = pullableSelected.map { it.account to it.projectId }
+                                    if (refs.isEmpty() || busy) return@FloatingEditToolbarItem
+                                    scope.launch {
+                                        busy = true
+                                        TauriBridge.batchPullProjects(refs)
+                                            .onSuccess { msg ->
+                                                exitSelectionMode()
+                                                snackbarHostState.showSnackbar(msg)
+                                                refreshAll()
+                                            }
+                                            .onFailure { snackbarHostState.showSnackbar("批量拉取失败：${it.message}") }
+                                        busy = false
+                                    }
+                                },
+                                icon = COUIIcons.Download,
+                                label = "批量拉取",
+                                enabled = !busy && !status.pixcakeRunning && pullableSelected.isNotEmpty(),
                             )
                         }
                     }
@@ -258,6 +397,24 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                 status = status,
                                 busy = busy,
                                 errorBanner = errorBanner,
+                                selectionMode = selectionMode,
+                                selectedKeys = selectedKeys,
+                                onEnterSelection = { initialKey ->
+                                    selectionMode = true
+                                    selectedKeys = if (initialKey != null) setOf(initialKey) else emptySet()
+                                },
+                                onExitSelection = { exitSelectionMode() },
+                                onToggleSelect = { key ->
+                                    selectedKeys = if (key in selectedKeys) selectedKeys - key else selectedKeys + key
+                                },
+                                onToggleSelectAll = {
+                                    val allKeys = status.projects.mapTo(HashSet()) { projectSelectionKey(it) }
+                                    selectedKeys = if (selectedKeys.size == allKeys.size && allKeys.isNotEmpty()) {
+                                        emptySet()
+                                    } else {
+                                        allKeys
+                                    }
+                                },
                                 onSyncNow = { triggerSync() },
                                 onTogglePause = {
                                     scope.launch {
@@ -381,6 +538,12 @@ private fun ProjectsPage(
     status: DaemonStatusSnapshot,
     busy: Boolean,
     errorBanner: String?,
+    selectionMode: Boolean,
+    selectedKeys: Set<String>,
+    onEnterSelection: (String?) -> Unit,
+    onExitSelection: () -> Unit,
+    onToggleSelect: (String) -> Unit,
+    onToggleSelectAll: () -> Unit,
     onSyncNow: () -> Unit,
     onTogglePause: () -> Unit,
     onToggleAutoSync: (Long, Boolean) -> Unit,
@@ -390,25 +553,63 @@ private fun ProjectsPage(
 ) {
     var conflictTarget by remember { mutableStateOf<SyncedProjectView?>(null) }
     val colors = COUITheme.colorScheme
+    val allSelected = status.projects.isNotEmpty() && selectedKeys.size == status.projects.size
 
     CouiPage(
-        title = "PixCake Sync",
+        title = if (selectionMode) {
+            if (selectedKeys.isEmpty()) "选择项目" else "已选 ${selectedKeys.size} 项"
+        } else {
+            "PixCake Sync"
+        },
         topBarStyle = CouiTopBarStyle.SettingsHome,
+        navigationIcon = if (selectionMode) {
+            {
+                IconButton(onClick = onExitSelection) {
+                    Icon(
+                        imageVector = COUIIcons.Close,
+                        contentDescription = "退出多选",
+                        tint = colors.labelPrimary,
+                    )
+                }
+            }
+        } else {
+            null
+        },
         actions = {
-            TagView(
-                text = if (status.portableMode) "便携版 · ${status.currentOs}" else "标准版 · ${status.currentOs}",
-                colors = TagViewDefaults.tagViewColors(
-                    containerColor = colors.container4,
-                    contentColor = colors.labelSecondary,
-                ),
-            )
-            Spacer(Modifier.width(8.dp))
-            IconButton(onClick = onTogglePause) {
-                Icon(
-                    imageVector = if (status.autoSyncPaused) COUIIcons.Play else COUIIcons.Pause,
-                    contentDescription = if (status.autoSyncPaused) "恢复同步" else "暂停同步",
-                    tint = colors.labelPrimary,
+            if (selectionMode) {
+                TextButton(
+                    text = if (allSelected) "取消全选" else "全选",
+                    onClick = onToggleSelectAll,
+                    colors = ButtonDefaults.textButtonColorsBorderless(),
+                    minHeight = 36.dp,
+                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                 )
+            } else {
+                TagView(
+                    text = if (status.portableMode) "便携版 · ${status.currentOs}" else "标准版 · ${status.currentOs}",
+                    colors = TagViewDefaults.tagViewColors(
+                        containerColor = colors.container4,
+                        contentColor = colors.labelSecondary,
+                    ),
+                )
+                if (status.projects.isNotEmpty()) {
+                    Spacer(Modifier.width(4.dp))
+                    IconButton(onClick = { onEnterSelection(null) }) {
+                        Icon(
+                            imageVector = COUIIcons.SelectAll,
+                            contentDescription = "多选项目",
+                            tint = colors.labelPrimary,
+                        )
+                    }
+                }
+                Spacer(Modifier.width(2.dp))
+                IconButton(onClick = onTogglePause) {
+                    Icon(
+                        imageVector = if (status.autoSyncPaused) COUIIcons.Play else COUIIcons.Pause,
+                        contentDescription = if (status.autoSyncPaused) "恢复同步" else "暂停同步",
+                        tint = colors.labelPrimary,
+                    )
+                }
             }
         },
         overlays = {
@@ -542,7 +743,24 @@ private fun ProjectsPage(
         }
 
         item(key = "projects_header") {
-            PreferenceCategory(title = "项目列表（${status.projects.size}）")
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(end = 16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(modifier = Modifier.weight(1f)) {
+                    PreferenceCategory(title = "项目列表（${status.projects.size}）")
+                }
+                if (status.projects.isNotEmpty() && !selectionMode) {
+                    TextButton(
+                        text = "多选",
+                        onClick = { onEnterSelection(null) },
+                        colors = ButtonDefaults.textButtonColorsBorderless(),
+                        minHeight = 32.dp,
+                        insideMargin = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
+            }
         }
 
         if (status.projects.isEmpty()) {
@@ -563,10 +781,15 @@ private fun ProjectsPage(
                 key = { "${status.projects[it].account}_${status.projects[it].projectId}" },
             ) { idx ->
                 val proj = status.projects[idx]
+                val key = projectSelectionKey(proj)
                 ProjectCard(
                     proj = proj,
                     pixcakeRunning = status.pixcakeRunning,
                     busy = busy,
+                    selectionMode = selectionMode,
+                    selected = key in selectedKeys,
+                    onToggleSelect = { onToggleSelect(key) },
+                    onLongPressSelect = { onEnterSelection(key) },
                     onToggleAutoSync = { onToggleAutoSync(proj.projectId, it) },
                     onPush = { onPush(proj) },
                     onPull = { onPull(proj) },
@@ -610,6 +833,10 @@ private fun ProjectCard(
     proj: SyncedProjectView,
     pixcakeRunning: Boolean,
     busy: Boolean,
+    selectionMode: Boolean,
+    selected: Boolean,
+    onToggleSelect: () -> Unit,
+    onLongPressSelect: () -> Unit,
     onToggleAutoSync: (Boolean) -> Unit,
     onPush: () -> Unit,
     onPull: () -> Unit,
@@ -627,14 +854,35 @@ private fun ProjectCard(
         else -> Triple("库缺失", colors.error.copy(alpha = 0.14f), colors.error)
     }
 
-    Card(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 12.dp)) {
+    val cardBg = if (selectionMode && selected) {
+        lerp(colors.cardBackground, colors.primary, 0.08f)
+    } else {
+        colors.cardBackground
+    }
+
+    Card(
+        modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 12.dp),
+        colors = CardDefaults.defaultColors(color = cardBg),
+        onClick = if (selectionMode) onToggleSelect else null,
+        onLongPress = if (!selectionMode) onLongPressSelect else onToggleSelect,
+    ) {
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                AnimatedVisibility(visible = selectionMode) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            state = if (selected) ToggleableState.On else ToggleableState.Off,
+                            onClick = null,
+                        )
+                        Spacer(Modifier.width(12.dp))
+                    }
+                }
+
+                Column(modifier = Modifier.weight(1f).padding(end = if (selectionMode) 0.dp else 12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = proj.name.ifBlank { "项目 ${proj.projectId}" },
@@ -652,6 +900,16 @@ private fun ProjectCard(
                                 contentColor = badgeFg,
                             ),
                         )
+                        if (selectionMode && proj.autoSync) {
+                            Spacer(Modifier.width(6.dp))
+                            TagView(
+                                text = "自动",
+                                colors = TagViewDefaults.tagViewColors(
+                                    containerColor = colors.primary.copy(alpha = 0.12f),
+                                    contentColor = colors.primary,
+                                ),
+                            )
+                        }
                     }
                     Spacer(Modifier.height(4.dp))
                     Text(
@@ -661,17 +919,19 @@ private fun ProjectCard(
                     )
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "自动",
-                        style = COUITheme.textStyles.bodyXS,
-                        color = colors.labelTertiary,
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Switch(
-                        checked = proj.autoSync,
-                        onCheckedChange = onToggleAutoSync,
-                    )
+                if (!selectionMode) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "自动",
+                            style = COUITheme.textStyles.bodyXS,
+                            color = colors.labelTertiary,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Switch(
+                            checked = proj.autoSync,
+                            onCheckedChange = onToggleAutoSync,
+                        )
+                    }
                 }
             }
 
@@ -684,7 +944,7 @@ private fun ProjectCard(
                 )
             }
 
-            val showActions = proj.status == "conflict" || proj.hasLocal || proj.hasRemote
+            val showActions = !selectionMode && (proj.status == "conflict" || proj.hasLocal || proj.hasRemote)
             if (showActions) {
                 Spacer(Modifier.height(12.dp))
                 Row(

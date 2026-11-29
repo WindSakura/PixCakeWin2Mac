@@ -99,6 +99,7 @@ fun CouiPageScaffold(
     modifier: Modifier = Modifier,
     subtitle: String = "",
     onBack: (() -> Unit)? = null,
+    navigationIcon: (@Composable () -> Unit)? = null,
     topBarStyle: CouiTopBarStyle = CouiTopBarStyle.Large,
     wide: Boolean = false,
     actions: @Composable RowScope.() -> Unit = {},
@@ -120,6 +121,7 @@ fun CouiPageScaffold(
                 backdrop = backdrop,
                 subtitle = subtitle,
                 onBack = onBack,
+                navigationIcon = navigationIcon,
                 style = topBarStyle,
                 wide = wide,
                 actions = actions,
@@ -173,6 +175,7 @@ fun CouiPage(
     modifier: Modifier = Modifier,
     subtitle: String = "",
     onBack: (() -> Unit)? = null,
+    navigationIcon: (@Composable () -> Unit)? = null,
     topBarStyle: CouiTopBarStyle = CouiTopBarStyle.Large,
     wide: Boolean = false,
     actions: @Composable RowScope.() -> Unit = {},
@@ -186,6 +189,7 @@ fun CouiPage(
         modifier = modifier,
         subtitle = subtitle,
         onBack = onBack,
+        navigationIcon = navigationIcon,
         topBarStyle = topBarStyle,
         wide = wide,
         actions = actions,
@@ -223,6 +227,7 @@ fun CouiPageTopBar(
     modifier: Modifier = Modifier,
     subtitle: String = "",
     onBack: (() -> Unit)? = null,
+    navigationIcon: (@Composable () -> Unit)? = null,
     style: CouiTopBarStyle = CouiTopBarStyle.Large,
     wide: Boolean = false,
     actions: @Composable RowScope.() -> Unit = {},
@@ -242,7 +247,7 @@ fun CouiPageTopBar(
     } else {
         null
     }
-    val navigationIcon: @Composable () -> Unit = {
+    val resolvedNavigationIcon: @Composable () -> Unit = navigationIcon ?: {
         if (onBack != null) {
             IconButton(onClick = onBack) {
                 Icon(
@@ -261,7 +266,7 @@ fun CouiPageTopBar(
             color = barColor,
             scrollBehavior = scrollBehavior,
             glow = glow,
-            navigationIcon = navigationIcon,
+            navigationIcon = resolvedNavigationIcon,
             actions = actions,
         )
     } else {
@@ -277,7 +282,7 @@ fun CouiPageTopBar(
             titlePadding = if (home) 24.dp else Dp.Unspecified,
             largeTitleBottomMargin = if (home) 14.dp else Dp.Unspecified,
             glow = glow,
-            navigationIcon = navigationIcon,
+            navigationIcon = resolvedNavigationIcon,
             actions = actions,
         )
     }
