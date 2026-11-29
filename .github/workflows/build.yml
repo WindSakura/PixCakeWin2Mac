@@ -7,6 +7,20 @@ on:
   pull_request:
     branches: [main, master]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag (e.g. v0.1.0; leave empty to update rolling 'latest' release)"
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark as prerelease (only used when release_tag is set)"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: write
@@ -127,7 +141,10 @@ jobs:
           Copy-Item "target\${{ matrix.rust_target }}\release\pixcake-sync-app.exe" "release-assets\PixCakeSync-windows-x64-portable\PixCakeSync.exe"
           Compress-Archive -Path "release-assets\PixCakeSync-windows-x64-portable" -DestinationPath "release-assets\PixCakeSync-windows-x64-portable.zip" -Force
           Remove-Item -Recurse -Force "release-assets\PixCakeSync-windows-x64-portable"
-          Get-ChildItem "target\${{ matrix.rust_target }}\release\bundle\nsis\*.exe" | Copy-Item -Destination "release-assets\"
+          $nsis = Get-ChildItem "target\${{ matrix.rust_target }}\release\bundle\nsis\*.exe" | Select-Object -First 1
+          if ($nsis) {
+            Copy-Item $nsis.FullName -Destination "release-assets\PixCakeSync-windows-x64-setup.exe"
+          }
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -139,17 +156,80 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [build-desktop, test-python]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))
     runs-on: ubuntu-latest
     steps:
-      - name: Download all build artifacts
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download desktop build artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: pixcake-sync-*
           path: artifacts
           merge-multiple: true
 
-      - name: Create GitHub Release
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "name=PixCake Sync $TAG" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "rolling=false" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ inputs.release_tag }}" ]]; then
+            TAG="${{ inputs.release_tag }}"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "name=PixCake Sync $TAG" >> "$GITHUB_OUTPUT"
+            echo "prerelease=${{ inputs.prerelease }}" >> "$GITHUB_OUTPUT"
+            echo "rolling=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=latest" >> "$GITHUB_OUTPUT"
+            echo "name=PixCake Sync Latest" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "rolling=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Update rolling latest tag
+        if: steps.meta.outputs.rolling == 'true'
+        run: |
+          git tag -f latest "${{ github.sha }}"
+          git push -f origin refs/tags/latest
+
+      - name: List release assets
+        run: ls -lh artifacts/
+
+      - name: Publish formal Release
+        if: steps.meta.outputs.rolling == 'false'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ steps.meta.outputs.name }}
+          prerelease: ${{ steps.meta.outputs.prerelease }}
           generate_release_notes: true
+          make_latest: ${{ steps.meta.outputs.prerelease == 'false' && 'true' || 'false' }}
+          files: artifacts/*
+
+      - name: Publish rolling Latest Release
+        if: steps.meta.outputs.rolling == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: PixCake Sync Latest
+          prerelease: true
+          make_latest: false
+          body: |
+            自动构建的最新开发版（提交 `${{ github.sha }}`）。
+
+            ### 包含产物
+            - **macOS Apple Silicon (arm64) 便携版**：`PixCakeSync-macos-arm64-portable.zip`
+            - **macOS Intel (x64) 便携版**：`PixCakeSync-macos-x64-portable.zip`
+            - **Windows (x64) 便携版**：`PixCakeSync-windows-x64-portable.zip`
+            - **Windows (x64) 安装包**：`PixCakeSync-windows-x64-setup.exe`
           files: artifacts/*
