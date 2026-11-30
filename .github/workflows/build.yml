@@ -117,18 +117,28 @@ jobs:
         with:
           tool: tauri-cli@2
 
-      - name: Build macOS portable bundle
+      - name: Build macOS portable bundle and DMG installer
         if: matrix.platform == 'macos'
         shell: bash
         run: |
           cd src-tauri
           cargo tauri build --target ${{ matrix.rust_target }} --bundles app
           cd ..
+          APP_SRC="target/${{ matrix.rust_target }}/release/bundle/macos/PixCake Sync.app"
+
           OUT="release-assets/PixCakeSync-macos-${{ matrix.arch }}-portable"
           mkdir -p "$OUT/portable"
-          cp -R "target/${{ matrix.rust_target }}/release/bundle/macos/PixCake Sync.app" "$OUT/"
+          cp -R "$APP_SRC" "$OUT/"
           (cd release-assets && zip -r -y "PixCakeSync-macos-${{ matrix.arch }}-portable.zip" "PixCakeSync-macos-${{ matrix.arch }}-portable")
           rm -rf "$OUT"
+
+          DMG_STAGE="release-assets/dmg-stage-${{ matrix.arch }}"
+          mkdir -p "$DMG_STAGE"
+          cp -R "$APP_SRC" "$DMG_STAGE/"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          hdiutil create -volname "PixCake Sync" -srcfolder "$DMG_STAGE" -ov -format UDZO \
+            "release-assets/PixCakeSync-macos-${{ matrix.arch }}.dmg"
+          rm -rf "$DMG_STAGE"
 
       - name: Build Windows portable & installer
         if: matrix.platform == 'windows'
@@ -228,7 +238,9 @@ jobs:
             自动构建的最新开发版（提交 `${{ github.sha }}`）。
 
             ### 包含产物
+            - **macOS Apple Silicon (arm64) 安装镜像**：`PixCakeSync-macos-arm64.dmg`
             - **macOS Apple Silicon (arm64) 便携版**：`PixCakeSync-macos-arm64-portable.zip`
+            - **macOS Intel (x64) 安装镜像**：`PixCakeSync-macos-x64.dmg`
             - **macOS Intel (x64) 便携版**：`PixCakeSync-macos-x64-portable.zip`
             - **Windows (x64) 便携版**：`PixCakeSync-windows-x64-portable.zip`
             - **Windows (x64) 安装包**：`PixCakeSync-windows-x64-setup.exe`

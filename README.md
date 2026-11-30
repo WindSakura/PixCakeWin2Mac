@@ -68,8 +68,10 @@ flowchart LR
 
 | 平台与架构 | 产物文件 | 说明 |
 | --- | --- | --- |
-| macOS Apple Silicon (`arm64`) | `PixCakeSync-macos-arm64-portable.zip` | 解压即用的便携版（含 `PixCake Sync.app` 与 `portable/`） |
-| macOS Intel (`x64`) | `PixCakeSync-macos-x64-portable.zip` | 解压即用的便携版（含 `PixCake Sync.app` 与 `portable/`） |
+| macOS Apple Silicon (`arm64`) 安装镜像 | `PixCakeSync-macos-arm64.dmg` | 双击打开并拖入「应用程序」的标准安装包 |
+| macOS Apple Silicon (`arm64`) 便携版 | `PixCakeSync-macos-arm64-portable.zip` | 解压即用的便携版（含 `PixCake Sync.app` 与 `portable/`） |
+| macOS Intel (`x64`) 安装镜像 | `PixCakeSync-macos-x64.dmg` | 双击打开并拖入「应用程序」的标准安装包 |
+| macOS Intel (`x64`) 便携版 | `PixCakeSync-macos-x64-portable.zip` | 解压即用的便携版（含 `PixCake Sync.app` 与 `portable/`） |
 | Windows (`x64`) 便携版 | `PixCakeSync-windows-x64-portable.zip` | 绿色免安装（含 `PixCakeSync.exe` 与 `portable/`） |
 | Windows (`x64`) 安装包 | `PixCakeSync-windows-x64-setup.exe` | 标准 NSIS 安装向导 |
 
