@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Studio charcoal squircle background (matching PixCake official icon) -->
+    <linearGradient id="bgGrad" x1="160" y1="100" x2="864" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1C1D21"/>
+      <stop offset="50%" stop-color="#151517"/>
+      <stop offset="100%" stop-color="#111113"/>
+    </linearGradient>
+
+    <!-- Crisp dark-gray outer bezel matching PixCake official rim -->
+    <linearGradient id="rimGrad" x1="512" y1="92" x2="512" y2="932" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#45474F"/>
+      <stop offset="45%" stop-color="#323338"/>
+      <stop offset="100%" stop-color="#27282D"/>
+    </linearGradient>
+
+    <!-- Warm ambient glow behind the cream orb -->
+    <radialGradient id="warmAmbient" cx="514" cy="434" r="285" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFE680" stop-opacity="0.16"/>
+      <stop offset="48%" stop-color="#7B4E17" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#151517" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Cool COUI 17 Sync blue ambient halo -->
+    <radialGradient id="blueAmbient" cx="512" cy="512" r="415" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3482FF" stop-opacity="0.03"/>
+      <stop offset="70%" stop-color="#3482FF" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#151517" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Seamless opaque warm amber-brown triangle interior fill -->
+    <linearGradient id="sliceFill" x1="382" y1="470" x2="656" y2="540" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6A4315"/>
+      <stop offset="52%" stop-color="#31200E"/>
+      <stop offset="100%" stop-color="#181410"/>
+    </linearGradient>
+
+    <!-- PixCake vivid canary yellow stroke -->
+    <linearGradient id="yellowStroke" x1="376" y1="396" x2="668" y2="636" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFE73A"/>
+      <stop offset="55%" stop-color="#FFD600"/>
+      <stop offset="100%" stop-color="#F6C400"/>
+    </linearGradient>
+
+    <!-- PixCake vivid vermilion-orange crust stroke -->
+    <linearGradient id="orangeStroke" x1="396" y1="656" x2="664" y2="528" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF4D00"/>
+      <stop offset="100%" stop-color="#FF6719"/>
+    </linearGradient>
+
+    <!-- Luminous cream orb -->
+    <linearGradient id="orbGrad" x1="468" y1="478" x2="560" y2="386" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="58%" stop-color="#FFF9DC"/>
+      <stop offset="100%" stop-color="#FFEC9E"/>
+    </linearGradient>
+
+    <!-- Soft warm halo behind the orb -->
+    <radialGradient id="orbHalo" cx="514" cy="432" r="98" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF2B2" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#FFE37A" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#FFE37A" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Bidirectional Sync Arcs (COUI 17 Electric Blue) -->
+    <linearGradient id="syncArcTop" x1="235" y1="377" x2="779" y2="358" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB" stop-opacity="0.80"/>
+      <stop offset="55%" stop-color="#3482FF"/>
+      <stop offset="100%" stop-color="#69C4FF"/>
+    </linearGradient>
+
+    <linearGradient id="syncArcBottom" x1="789" y1="647" x2="245" y2="666" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB" stop-opacity="0.80"/>
+      <stop offset="55%" stop-color="#3482FF"/>
+      <stop offset="100%" stop-color="#58D4FF"/>
+    </linearGradient>
+
+    <clipPath id="squircleClip">
+      <rect x="92" y="92" width="840" height="840" rx="188" ry="188"/>
+    </clipPath>
+  </defs>
+
+  <!-- Container Squircle -->
+  <g clip-path="url(#squircleClip)">
+    <rect x="92" y="92" width="840" height="840" fill="url(#bgGrad)"/>
+    <rect x="92" y="92" width="840" height="840" fill="url(#blueAmbient)"/>
+    <rect x="92" y="92" width="840" height="840" fill="url(#warmAmbient)"/>
+  </g>
+
+  <!-- Crisp Outer Rim -->
+  <rect x="93.5" y="93.5" width="837" height="837" rx="186.5" ry="186.5"
+        fill="none" stroke="url(#rimGrad)" stroke-width="4"/>
+
+  <!-- Bidirectional Sync Orbit (Radius 308 centered at 512,512) -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Soft luminous underlay -->
+    <path d="M 235.2 377.0 A 308 308 0 0 1 778.7 358.0"
+          stroke="#3482FF" stroke-opacity="0.20" stroke-width="50"/>
+    <path d="M 788.8 647.0 A 308 308 0 0 1 245.3 666.0"
+          stroke="#3482FF" stroke-opacity="0.20" stroke-width="50"/>
+
+    <!-- Top clockwise arc + chord-aligned 76 deg chevron -->
+    <path d="M 235.2 377.0 A 308 308 0 0 1 778.7 358.0"
+          stroke="url(#syncArcTop)" stroke-width="34"/>
+    <path d="M 729.0 342.8 L 778.7 358.0 L 781.4 306.1"
+          stroke="#69C4FF" stroke-width="34"/>
+
+    <!-- Bottom clockwise arc + point-symmetric 76 deg chevron -->
+    <path d="M 788.8 647.0 A 308 308 0 0 1 245.3 666.0"
+          stroke="url(#syncArcBottom)" stroke-width="34"/>
+    <path d="M 295.0 681.2 L 245.3 666.0 L 242.6 717.9"
+          stroke="#58D4FF" stroke-width="34"/>
+  </g>
+
+  <!-- Center PixCake Signature Cake Slice -->
+  <!-- 1. Lower orange crust cavity (strictly below the diagonal slope, zero seam) -->
+  <path d="M 656 516 L 656 656 L 388 656 Z" fill="#151517"/>
+  <!-- Flush orange L-shaped crust wall (outer right edge = 656+16 = 672, flush with yellow apex) -->
+  <path d="M 656 526 L 656 634 Q 656 656 634 656 L 398 656"
+        fill="none" stroke="url(#orangeStroke)" stroke-width="33"
+        stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- 2. Upper yellow triangular cake wedge (seamless amber fill + bold rounded yellow stroke) -->
+  <path d="M 388 402 L 656 516 L 388 656 Z"
+        fill="url(#sliceFill)" stroke="url(#yellowStroke)" stroke-width="32"
+        stroke-linejoin="round" stroke-linecap="round"/>
+
+  <!-- 3. Soft warm halo + glowing cream orb perched cleanly along upper slope -->
+  <circle cx="514" cy="432" r="98" fill="url(#orbHalo)"/>
+  <circle cx="514" cy="432" r="56" fill="url(#orbGrad)"/>
+</svg>
