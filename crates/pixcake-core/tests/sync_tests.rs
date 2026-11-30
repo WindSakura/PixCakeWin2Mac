@@ -515,18 +515,28 @@ fn test_sync_engine_progress_listener_and_unmapped_status() {
     assert_eq!(events.lock().unwrap().len(), 1);
     assert_eq!(events.lock().unwrap()[0].current, 1);
 
+    let foreign_prefix = if TargetOs::current() == TargetOs::Windows {
+        "/Volumes/DiskE"
+    } else {
+        "E:/"
+    };
     svc.record_failure(
         "user_1",
         101,
         Some("rev-1"),
-        "无法执行导入：\n- 有 5 条原图引用未在本机找到（检测到未映射盘符/卷：E:/，请添加路径映射规则）。",
+        &format!(
+            "无法执行导入：\n- 有 5 条原图引用未在本机找到（检测到未映射盘符/卷：{foreign_prefix}，请添加路径映射规则）。"
+        ),
     );
     let status = svc.get_status_snapshot().unwrap();
     assert_eq!(status.projects.len(), 1);
-    assert_eq!(status.projects[0].unmapped_prefixes, vec!["E:/".to_string()]);
-    assert_eq!(status.unmapped_prefixes, vec!["E:/".to_string()]);
+    assert_eq!(
+        status.projects[0].unmapped_prefixes,
+        vec![foreign_prefix.to_string()]
+    );
+    assert_eq!(status.unmapped_prefixes, vec![foreign_prefix.to_string()]);
 
-    // Once E:/ is mapped in HubConfig, it should disappear from unmapped_prefixes automatically
+    // Once E:/ <-> /Volumes/DiskE is mapped in HubConfig, it should disappear from unmapped_prefixes automatically
     let mut hub_with_rule = HubConfig::default();
     hub_with_rule.mappings.push(PathMappingRule {
         id: "e".into(),
