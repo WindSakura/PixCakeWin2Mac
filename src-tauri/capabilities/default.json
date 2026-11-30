@@ -4,6 +4,8 @@
   "description": "Default capabilities for PixCake Sync main window",
   "windows": ["main"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "dialog:default",
+    "notification:default"
   ]
 }

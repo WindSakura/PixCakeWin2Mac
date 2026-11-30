@@ -6,9 +6,9 @@ use crate::db::{
     table_columns, ProjectDbStats,
 };
 use crate::paths::{
-    ensure_safe_child, extract_workspace_relative, parent_dir_string, parse_account_uid,
-    reject_symlink, resolve_local_dir, resolve_local_file, safe_rel_posix, safe_sql_ident,
-    split_project_paths, translate_path, TargetOs,
+    detect_unmapped_prefixes, ensure_safe_child, extract_workspace_relative, parent_dir_string,
+    parse_account_uid, reject_symlink, resolve_local_dir, resolve_local_file, safe_rel_posix,
+    safe_sql_ident, split_project_paths, translate_path, TargetOs,
 };
 use anyhow::{anyhow, Context, Result};
 use rusqlite::types::Value as SqlValue;
@@ -105,6 +105,8 @@ pub struct InspectReport {
     pub ready: bool,
     pub blockers: Vec<String>,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub unmapped_prefixes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -597,7 +599,7 @@ struct InspectPlan {
     report: InspectReport,
 }
 
-fn is_ephemeral_cache_path(raw: &str) -> bool {
+pub(crate) fn is_ephemeral_cache_path(raw: &str) -> bool {
     let lower = raw.replace('\\', "/").to_ascii_lowercase();
     lower.contains("/thumbnail_cache/")
         || lower.contains("/craftexport/")
@@ -830,11 +832,25 @@ fn build_inspect_plan(
             ephemeral_orig_missing
         ));
     }
+    let missing_raw_paths: Vec<String> = originals_missing
+        .iter()
+        .map(|e| e.windows_path.clone())
+        .collect();
+    let unmapped_prefixes = detect_unmapped_prefixes(&missing_raw_paths, target_os, rules);
+
     if !originals_missing.is_empty() {
-        blockers.push(format!(
-            "有 {} 条原图引用未在本机找到（请检查路径映射规则）。",
-            originals_missing.len()
-        ));
+        if !unmapped_prefixes.is_empty() {
+            blockers.push(format!(
+                "有 {} 条原图引用未在本机找到（检测到未映射盘符/卷：{}，请添加路径映射规则）。",
+                originals_missing.len(),
+                unmapped_prefixes.join(", ")
+            ));
+        } else {
+            blockers.push(format!(
+                "有 {} 条原图引用未在本机找到（请检查路径映射规则或原图磁盘挂载）。",
+                originals_missing.len()
+            ));
+        }
     }
     if !active_att_missing.is_empty() {
         blockers.push(format!(
@@ -887,6 +903,7 @@ fn build_inspect_plan(
         ready: blockers.is_empty(),
         blockers,
         warnings,
+        unmapped_prefixes,
     };
 
     Ok(InspectPlan {

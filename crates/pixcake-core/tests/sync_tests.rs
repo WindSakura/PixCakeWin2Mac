@@ -1,12 +1,16 @@
 use pixcake_core::config::{
-    detect_runtime_paths, save_hub_config, HubConfig, LocalConfig, PathMappingRule,
-    ProjectSelectionMode,
+    detect_runtime_paths, save_hub_config, save_local_config, HubConfig, LocalConfig,
+    PathMappingRule, ProjectSelectionMode,
 };
 use pixcake_core::hub::{
-    load_local_sync_state, pull_project_from_hub, push_project_to_hub, resolve_conflict,
-    scan_projects, ConflictResolution, SyncStatus,
+    inspect_project_detail, load_local_sync_state, pull_project_from_hub, push_project_to_hub,
+    resolve_conflict, restore_project_revision, scan_projects, ConflictResolution, SyncStatus,
 };
-use pixcake_core::paths::{translate_path, TargetOs};
+use pixcake_core::daemon::{SyncEngineService, SyncProgressEvent};
+use pixcake_core::paths::{
+    detect_unmapped_prefixes, extract_drive_or_volume_prefix, extract_unmapped_prefixes_from_error,
+    is_prefix_mapped, translate_path, TargetOs,
+};
 use pixcake_core::snapshot::{
     export_snapshot, import_snapshot, rollback_import, verify_snapshot, ImportOptions,
 };
@@ -401,4 +405,230 @@ fn test_real_windows_project_export_and_import_on_mac_backup_copy() {
     assert!(imp.applied);
     assert_eq!(imp.extend_id_updated, 68);
     assert_eq!(imp.import_parent_updated, 68);
+}
+
+#[test]
+fn test_unmapped_drive_detection_and_error_parsing() {
+    let rules = vec![PathMappingRule {
+        id: "v".into(),
+        label: "Photos".into(),
+        windows_prefix: "V:/".into(),
+        mac_prefix: "/Volumes/3T-1".into(),
+    }];
+
+    assert_eq!(
+        extract_drive_or_volume_prefix("e:\\Photos\\01.jpg"),
+        Some("E:/".to_string())
+    );
+    assert_eq!(
+        extract_drive_or_volume_prefix("/Volumes/MySSD/Shoot/a.arw"),
+        Some("/Volumes/MySSD".to_string())
+    );
+
+    let unmapped_for_mac = detect_unmapped_prefixes(
+        &[
+            "V:/Shoot/1.jpg".into(),
+            "E:/Archive/2.jpg".into(),
+            "z:\\RAW\\3.cr3".into(),
+            "/Volumes/3T-1/local.jpg".into(),
+        ],
+        TargetOs::MacOs,
+        &rules,
+    );
+    assert_eq!(unmapped_for_mac, vec!["E:/".to_string(), "Z:/".to_string()]);
+    assert!(is_prefix_mapped("V:/", TargetOs::MacOs, &rules));
+    assert!(!is_prefix_mapped("E:/", TargetOs::MacOs, &rules));
+
+    let unmapped_for_win = detect_unmapped_prefixes(
+        &[
+            "/Volumes/3T-1/1.jpg".into(),
+            "/Volumes/External4T/2.jpg".into(),
+        ],
+        TargetOs::Windows,
+        &rules,
+    );
+    assert_eq!(unmapped_for_win, vec!["/Volumes/External4T".to_string()]);
+
+    let err_msg = "无法执行导入：\n- 有 12 条原图引用未在本机找到（检测到未映射盘符/卷：E:/, Z:/，请添加路径映射规则）。";
+    assert_eq!(
+        extract_unmapped_prefixes_from_error(err_msg),
+        vec!["E:/".to_string(), "Z:/".to_string()]
+    );
+}
+
+#[test]
+fn test_sync_engine_progress_listener_and_unmapped_status() {
+    let tmp = TempDir::new().unwrap();
+    let app_dir = tmp.path().join("app");
+    let data_dir = tmp.path().join("pixcake_data");
+    let hub_dir = tmp.path().join("hub");
+    fs::create_dir_all(app_dir.join("portable")).unwrap();
+    fs::create_dir_all(&hub_dir).unwrap();
+
+    // Create one isolated local project so we can verify unmapped_prefixes propagates into status
+    let idx_db = data_dir.join("db/user_1/db/personal/user-base.db");
+    create_user_base(&idx_db, false);
+    {
+        let conn = Connection::open(&idx_db).unwrap();
+        conn.execute(
+            "INSERT INTO project (id, userId, name, type, path, update_time, created_time, disable, thumbnailCount, editedCount)
+             VALUES (101, 1, 'Shoot E', 0, '', 1000, 1000, 0, 1, 0)",
+            [],
+        )
+        .unwrap();
+    }
+    create_project_db(
+        &data_dir.join("db/user_1/project_101/project.db"),
+        101,
+        1,
+        "E:/Shoot/01.jpg",
+        "",
+        "",
+        0,
+    );
+
+    let paths = detect_runtime_paths(Some(&app_dir));
+    let local_cfg = LocalConfig {
+        pixcake_data_dir: data_dir.to_string_lossy().into_owned(),
+        sync_hub_dir: hub_dir.to_string_lossy().into_owned(),
+        ..LocalConfig::default()
+    };
+    save_local_config(&paths, &local_cfg).unwrap();
+    save_hub_config(&hub_dir, &HubConfig::default()).unwrap();
+
+    let svc = SyncEngineService::new(paths);
+
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<SyncProgressEvent>::new()));
+    let captured = events.clone();
+    svc.set_progress_listener(move |ev| {
+        captured.lock().unwrap().push(ev);
+    });
+    svc.emit_progress(SyncProgressEvent {
+        active: true,
+        operation: "batch_pull".into(),
+        current: 1,
+        total: 3,
+        project_id: Some(101),
+        project_name: "Shoot E".into(),
+        phase: "pulling".into(),
+    });
+    assert_eq!(events.lock().unwrap().len(), 1);
+    assert_eq!(events.lock().unwrap()[0].current, 1);
+
+    svc.record_failure(
+        "user_1",
+        101,
+        Some("rev-1"),
+        "无法执行导入：\n- 有 5 条原图引用未在本机找到（检测到未映射盘符/卷：E:/，请添加路径映射规则）。",
+    );
+    let status = svc.get_status_snapshot().unwrap();
+    assert_eq!(status.projects.len(), 1);
+    assert_eq!(status.projects[0].unmapped_prefixes, vec!["E:/".to_string()]);
+    assert_eq!(status.unmapped_prefixes, vec!["E:/".to_string()]);
+
+    // Once E:/ is mapped in HubConfig, it should disappear from unmapped_prefixes automatically
+    let mut hub_with_rule = HubConfig::default();
+    hub_with_rule.mappings.push(PathMappingRule {
+        id: "e".into(),
+        label: "Disk E".into(),
+        windows_prefix: "E:/".into(),
+        mac_prefix: "/Volumes/DiskE".into(),
+    });
+    save_hub_config(&hub_dir, &hub_with_rule).unwrap();
+    let status_after = svc.get_status_snapshot().unwrap();
+    assert!(status_after.unmapped_prefixes.is_empty());
+    assert!(status_after.projects[0].unmapped_prefixes.is_empty());
+    assert_eq!(status_after.mounts.len(), 1);
+    assert_eq!(status_after.mounts[0].label, "Disk E");
+}
+
+#[test]
+fn test_project_detail_cover_and_revision_restore() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let photo_dir = root.join("photos/ShootDetail");
+    fs::create_dir_all(&photo_dir).unwrap();
+    let photo_file = photo_dir.join("DSC001.JPG");
+    fs::write(&photo_file, b"img-data").unwrap();
+
+    let app_dir = root.join("app");
+    let data_dir = root.join("data");
+    let hub_dir = root.join("hub");
+    fs::create_dir_all(app_dir.join("portable")).unwrap();
+    fs::create_dir_all(&hub_dir).unwrap();
+
+    let account = "user_99";
+    let pid = 777001i64;
+    let idx_db = data_dir.join(format!("db/{account}/db/personal/user-base.db"));
+    create_user_base(&idx_db, false);
+    let cover_file = data_dir.join(format!("project/{account}/{pid}/albumnThumbnail/cover.jpg"));
+    fs::create_dir_all(cover_file.parent().unwrap()).unwrap();
+    fs::write(&cover_file, b"\xff\xd8\xff\xd9").unwrap();
+
+    let ori_str = photo_file.to_string_lossy().replace('\\', "/");
+    {
+        let conn = Connection::open(&idx_db).unwrap();
+        conn.execute(
+            "INSERT INTO project (id, userId, name, projectIcon, type, path, update_time, created_time, disable, cloudProjectType, thumbnailCount, editedCount)
+             VALUES (?1, 99, 'DetailTest', ?2, 1, ?3, 1000, 1000, 0, -1, 1, 0)",
+            rusqlite::params![
+                pid,
+                format!("project/{account}/{pid}/albumnThumbnail/cover.jpg"),
+                ori_str
+            ],
+        )
+        .unwrap();
+    }
+    let proj_db = data_dir.join(format!("db/{account}/project_{pid}/project.db"));
+    create_project_db(&proj_db, pid, 99, &ori_str, "", "", 2);
+
+    let paths = detect_runtime_paths(Some(&app_dir));
+    let local_cfg = LocalConfig {
+        pixcake_data_dir: data_dir.to_string_lossy().into_owned(),
+        sync_hub_dir: hub_dir.to_string_lossy().into_owned(),
+        ..LocalConfig::default()
+    };
+    let hub_cfg = HubConfig::default();
+    save_local_config(&paths, &local_cfg).unwrap();
+    save_hub_config(&hub_dir, &hub_cfg).unwrap();
+
+    // Push rev 1 (star = 2)
+    let head1 = push_project_to_hub(&paths, &local_cfg, &hub_cfg, account, pid, false).unwrap();
+
+    // Edit local project (star = 5) and push rev 2
+    {
+        let conn = Connection::open(&proj_db).unwrap();
+        conn.execute("UPDATE thumbnail SET starLevel = 5", []).unwrap();
+    }
+    let head2 = push_project_to_hub(&paths, &local_cfg, &hub_cfg, account, pid, false).unwrap();
+    assert_ne!(head1.rev_id, head2.rev_id);
+
+    // Inspect project detail: should see cover, local root path, and 2 history revisions
+    let detail = inspect_project_detail(&local_cfg, &hub_cfg, account, pid).unwrap();
+    assert!(detail.cover_path.is_some());
+    assert!(detail.local_root_exists);
+    assert_eq!(detail.history.len(), 2);
+    assert_eq!(detail.history[0].rev_id, head2.rev_id);
+    assert!(detail.history[0].is_current_head);
+    assert_eq!(detail.history[1].rev_id, head1.rev_id);
+    assert!(detail.history[1].snapshot_available);
+
+    // Restore historical rev 1 and verify starLevel rolls back to 2
+    let outcome = restore_project_revision(
+        &paths,
+        &local_cfg,
+        &hub_cfg,
+        account,
+        pid,
+        &head1.rev_id,
+        false,
+        true,
+    )
+    .unwrap();
+    assert!(outcome.applied);
+    let conn = Connection::open(&proj_db).unwrap();
+    let star: i64 = conn
+        .query_row("SELECT starLevel FROM thumbnail LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(star, 2);
 }

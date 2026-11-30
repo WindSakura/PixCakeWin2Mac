@@ -9,7 +9,8 @@ use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, RunEvent, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+use tauri_plugin_notification::NotificationExt;
 
 const SINGLE_INSTANCE_ADDR: &str = "127.0.0.1:47391";
 const SINGLE_INSTANCE_HELLO: &[u8] = b"PIXCAKE_SYNC_SHOW_V1";
@@ -79,10 +80,29 @@ pub fn run() {
 
     let close_service = service.clone();
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(AppState {
             service: service.clone(),
         })
         .setup(move |app| {
+            // Forward backend sync progress events to the COUI frontend
+            let progress_handle = app.handle().clone();
+            service.set_progress_listener(move |ev| {
+                let _ = progress_handle.emit("sync-progress", &ev);
+            });
+
+            // Forward backend notifications to OS native notification center
+            let notify_handle = app.handle().clone();
+            service.set_notification_listener(move |title, body| {
+                let _ = notify_handle
+                    .notification()
+                    .builder()
+                    .title(title)
+                    .body(body)
+                    .show();
+            });
+
             // Wake main window when a duplicate instance is launched
             if let Some(listener) = instance_listener {
                 let wake_handle = app.handle().clone();
@@ -211,6 +231,11 @@ pub fn run() {
             commands::open_log_folder,
             commands::check_mappings,
             commands::auto_detect_mappings,
+            commands::pick_folder,
+            commands::get_project_detail,
+            commands::restore_project_revision,
+            commands::load_project_cover,
+            commands::open_path_in_finder,
             commands::load_system_cjk_font,
         ])
         .build(tauri::generate_context!())

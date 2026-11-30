@@ -20,18 +20,53 @@ import model.FullConfigPayload
 import model.HubConfig
 import model.LocalConfig
 import model.MappingCheckResult
-import kotlin.io.encoding.Base64
-import kotlin.io.encoding.ExperimentalEncodingApi
+import model.ProjectDetailInfo
+import model.SyncProgressEvent
 import kotlin.js.Promise
 
 @JsFun("(cmd, argsJson) => window.__pixcakeBridge.invokeJson(cmd, argsJson)")
 private external fun jsInvokeJson(cmd: String, argsJson: String): Promise<JsString>
 
-@JsFun("() => window.__pixcakeBridge.loadOppoSansBase64()")
-private external fun jsLoadOppoSansBase64(): Promise<JsString>
+@JsFun("() => window.__pixcakeBridge.prepareOppoSansBytes()")
+private external fun jsPrepareOppoSansBytes(): Promise<JsNumber>
+
+@JsFun("(writeWord8, writeByte) => window.__pixcakeBridge.copyPreparedFontBytes(writeWord8, writeByte)")
+private external fun jsCopyPreparedFontBytes(
+    writeWord8: (Int, Int, Int, Int, Int, Int, Int, Int, Int) -> Unit,
+    writeByte: (Int, Int) -> Unit,
+)
+
+@JsFun("(path) => window.__pixcakeBridge.prepareCoverBytes(path)")
+private external fun jsPrepareCoverBytes(path: String): Promise<JsString>
+
+@JsFun("(id, writeWord8, writeByte) => window.__pixcakeBridge.copyPreparedBuffer(id, writeWord8, writeByte)")
+private external fun jsCopyPreparedBuffer(
+    id: Int,
+    writeWord8: (Int, Int, Int, Int, Int, Int, Int, Int, Int) -> Unit,
+    writeByte: (Int, Int) -> Unit,
+)
+
+@JsFun("(cb) => window.__pixcakeBridge.listenSyncProgress(cb)")
+private external fun jsListenSyncProgress(cb: (JsString) -> Unit): Int
+
+@JsFun("(id) => window.__pixcakeBridge.unlistenSyncProgress(id)")
+private external fun jsUnlistenSyncProgress(id: Int)
+
+@JsFun("(cb) => window.__pixcakeBridge.listenShortcuts(cb)")
+private external fun jsListenShortcuts(cb: (JsString) -> Unit): Int
+
+@JsFun("(id) => window.__pixcakeBridge.unlistenShortcuts(id)")
+private external fun jsUnlistenShortcuts(id: Int)
 
 @JsFun("() => window.__pixcakeBridge.hideSplash()")
 external fun hideSplashScreen()
+
+private fun putInt32Le(dst: ByteArray, pos: Int, value: Int) {
+    dst[pos] = value.toByte()
+    dst[pos + 1] = (value ushr 8).toByte()
+    dst[pos + 2] = (value ushr 16).toByte()
+    dst[pos + 3] = (value ushr 24).toByte()
+}
 
 object TauriBridge {
     val json = Json {
@@ -52,11 +87,78 @@ object TauriBridge {
         }
     }
 
-    @OptIn(ExperimentalEncodingApi::class)
     suspend fun loadOppoSansBytes(): ByteArray? {
         return runCatching {
-            val b64 = jsLoadOppoSansBase64().await<JsString>().toString()
-            if (b64.isBlank()) null else Base64.decode(b64)
+            val len = jsPrepareOppoSansBytes().await<JsNumber>().toInt()
+            if (len <= 0) return@runCatching null
+            val out = ByteArray(len)
+            jsCopyPreparedFontBytes(
+                writeWord8 = { off, w0, w1, w2, w3, w4, w5, w6, w7 ->
+                    putInt32Le(out, off, w0)
+                    putInt32Le(out, off + 4, w1)
+                    putInt32Le(out, off + 8, w2)
+                    putInt32Le(out, off + 12, w3)
+                    putInt32Le(out, off + 16, w4)
+                    putInt32Le(out, off + 20, w5)
+                    putInt32Le(out, off + 24, w6)
+                    putInt32Le(out, off + 28, w7)
+                },
+                writeByte = { off, b ->
+                    out[off] = b.toByte()
+                },
+            )
+            out
+        }.getOrNull()
+    }
+
+    fun listenSyncProgress(onEvent: (SyncProgressEvent) -> Unit): Int {
+        return jsListenSyncProgress { raw ->
+            runCatching {
+                json.decodeFromString(SyncProgressEvent.serializer(), raw.toString())
+            }.onSuccess(onEvent)
+        }
+    }
+
+    fun unlistenSyncProgress(id: Int) {
+        jsUnlistenSyncProgress(id)
+    }
+
+    fun listenShortcuts(onAction: (String) -> Unit): Int {
+        return jsListenShortcuts { raw ->
+            onAction(raw.toString())
+        }
+    }
+
+    fun unlistenShortcuts(id: Int) {
+        jsUnlistenShortcuts(id)
+    }
+
+    suspend fun loadProjectCoverBytes(path: String): ByteArray? {
+        return runCatching {
+            val token = jsPrepareCoverBytes(path).await<JsString>().toString()
+            val sep = token.indexOf(':')
+            if (sep <= 0) return@runCatching null
+            val bufId = token.substring(0, sep).toIntOrNull() ?: return@runCatching null
+            val len = token.substring(sep + 1).toIntOrNull() ?: return@runCatching null
+            if (bufId <= 0 || len <= 0) return@runCatching null
+            val out = ByteArray(len)
+            jsCopyPreparedBuffer(
+                id = bufId,
+                writeWord8 = { off, w0, w1, w2, w3, w4, w5, w6, w7 ->
+                    putInt32Le(out, off, w0)
+                    putInt32Le(out, off + 4, w1)
+                    putInt32Le(out, off + 8, w2)
+                    putInt32Le(out, off + 12, w3)
+                    putInt32Le(out, off + 16, w4)
+                    putInt32Le(out, off + 20, w5)
+                    putInt32Le(out, off + 24, w6)
+                    putInt32Le(out, off + 28, w7)
+                },
+                writeByte = { off, b ->
+                    out[off] = b.toByte()
+                },
+            )
+            out
         }.getOrNull()
     }
 
@@ -95,16 +197,17 @@ object TauriBridge {
         },
     )
 
-    suspend fun batchPushProjects(items: List<Pair<String, Long>>): Result<String> = call(
+    suspend fun batchPushProjects(items: List<Triple<String, Long, String>>): Result<String> = call(
         "batch_push_projects",
         buildJsonObject {
             put(
                 "items",
                 buildJsonArray {
-                    items.forEach { (account, projectId) ->
+                    items.forEach { (account, projectId, name) ->
                         addJsonObject {
                             put("account", account)
                             put("projectId", projectId)
+                            put("name", name)
                         }
                     }
                 },
@@ -113,7 +216,7 @@ object TauriBridge {
     )
 
     suspend fun batchPullProjects(
-        items: List<Pair<String, Long>>,
+        items: List<Triple<String, Long, String>>,
         allowMissing: Boolean = false,
     ): Result<String> = call(
         "batch_pull_projects",
@@ -121,10 +224,11 @@ object TauriBridge {
             put(
                 "items",
                 buildJsonArray {
-                    items.forEach { (account, projectId) ->
+                    items.forEach { (account, projectId, name) ->
                         addJsonObject {
                             put("account", account)
                             put("projectId", projectId)
+                            put("name", name)
                         }
                     }
                 },
@@ -183,4 +287,40 @@ object TauriBridge {
     suspend fun checkMappings(): Result<List<MappingCheckResult>> = call("check_mappings")
 
     suspend fun autoDetectDefaultMappings(): Result<FullConfigPayload> = call("auto_detect_mappings")
+
+    suspend fun pickFolder(title: String? = null, defaultPath: String? = null): Result<String?> = call(
+        "pick_folder",
+        buildJsonObject {
+            if (!title.isNullOrBlank()) put("title", title)
+            if (!defaultPath.isNullOrBlank()) put("defaultPath", defaultPath)
+        },
+    )
+
+    suspend fun getProjectDetail(account: String, projectId: Long): Result<ProjectDetailInfo> = call(
+        "get_project_detail",
+        buildJsonObject {
+            put("account", account)
+            put("projectId", projectId)
+        },
+    )
+
+    suspend fun restoreProjectRevision(
+        account: String,
+        projectId: Long,
+        revId: String,
+        allowMissing: Boolean = false,
+    ): Result<String> = call(
+        "restore_project_revision",
+        buildJsonObject {
+            put("account", account)
+            put("projectId", projectId)
+            put("revId", revId)
+            put("allowMissing", allowMissing)
+        },
+    )
+
+    suspend fun openPathInFinder(path: String): Result<Unit> = call<JsonElement>(
+        "open_path_in_finder",
+        buildJsonObject { put("path", path) },
+    ).map { }
 }

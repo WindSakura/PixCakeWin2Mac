@@ -250,6 +250,102 @@ pub fn translate_path(
     }
 }
 
+/// Extract the top-level Windows drive (`E:/`) or macOS external volume (`/Volumes/MyDisk`) prefix
+/// from a raw absolute path, suitable as a suggested mapping rule prefix.
+pub fn extract_drive_or_volume_prefix(raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim();
+    if is_windows_abs_path(trimmed) {
+        let drive = trimmed.as_bytes()[0].to_ascii_uppercase() as char;
+        return Some(format!("{drive}:/"));
+    }
+    if is_mac_abs_path(trimmed) {
+        let norm = normalize_mac_path(trimmed);
+        if let Some(rest) = norm.strip_prefix("/Volumes/") {
+            let vol = rest.split('/').next().unwrap_or("").trim();
+            if !vol.is_empty() {
+                return Some(format!("/Volumes/{vol}"));
+            }
+        }
+    }
+    None
+}
+
+/// Check whether a drive or volume prefix is already covered by existing mapping rules for `target_os`.
+pub fn is_prefix_mapped(prefix: &str, target_os: TargetOs, rules: &[PathMappingRule]) -> bool {
+    if translate_path(prefix, target_os, rules).is_some() {
+        return true;
+    }
+    let Some(src_os) = detect_path_os(prefix) else {
+        return false;
+    };
+    if src_os == target_os {
+        return true;
+    }
+    match (src_os, target_os) {
+        (TargetOs::Windows, TargetOs::MacOs) => {
+            let norm = normalize_windows_path(prefix).to_ascii_lowercase();
+            rules.iter().any(|r| {
+                let w = normalize_windows_path(&r.windows_prefix).to_ascii_lowercase();
+                is_windows_abs_path(&w)
+                    && is_mac_abs_path(&normalize_mac_path(&r.mac_prefix))
+                    && (w == norm || w.starts_with(&norm))
+            })
+        }
+        (TargetOs::MacOs, TargetOs::Windows) => {
+            let norm = normalize_mac_path(prefix);
+            let with_slash = format!("{norm}/");
+            rules.iter().any(|r| {
+                let m = normalize_mac_path(&r.mac_prefix);
+                is_mac_abs_path(&m)
+                    && is_windows_abs_path(&normalize_windows_path(&r.windows_prefix))
+                    && (m == norm || m.starts_with(&with_slash))
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Given raw paths from a snapshot, return sorted, deduplicated drive/volume prefixes
+/// belonging to the other OS that are not covered by `rules`.
+pub fn detect_unmapped_prefixes(
+    raw_paths: &[String],
+    target_os: TargetOs,
+    rules: &[PathMappingRule],
+) -> Vec<String> {
+    let mut set = std::collections::BTreeSet::new();
+    for raw in raw_paths {
+        let Some(src_os) = detect_path_os(raw) else {
+            continue;
+        };
+        if src_os == target_os {
+            continue;
+        }
+        if translate_path(raw, target_os, rules).is_none() {
+            if let Some(prefix) = extract_drive_or_volume_prefix(raw) {
+                set.insert(prefix);
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// Parse unmapped drive/volume prefixes embedded in an import error message.
+pub fn extract_unmapped_prefixes_from_error(err: &str) -> Vec<String> {
+    const MARKER: &str = "未映射盘符/卷：";
+    let mut set = std::collections::BTreeSet::new();
+    for part in err.split(MARKER).skip(1) {
+        let end = part
+            .find(|c| c == '，' || c == '）' || c == ')' || c == '\n')
+            .unwrap_or(part.len());
+        for token in part[..end].split(|c| c == ',' || c == '、') {
+            if let Some(prefix) = extract_drive_or_volume_prefix(token) {
+                set.insert(prefix);
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
 /// Resolve a potentially cross-OS path into an existing local file on the CURRENT host OS.
 pub fn resolve_local_file(raw_path: &str, rules: &[PathMappingRule]) -> Option<PathBuf> {
     let direct = Path::new(raw_path);

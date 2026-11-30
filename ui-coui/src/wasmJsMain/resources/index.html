@@ -67,29 +67,155 @@
           return JSON.stringify({ __error: msg });
         }
       },
-      async loadOppoSansBase64() {
+      _fontBytes: null,
+      _binaryBuffers: new Map(),
+      _nextBufferId: 1,
+      _syncProgressListeners: new Map(),
+      _shortcutListeners: new Map(),
+      _nextListenerId: 1,
+      async prepareOppoSansBytes() {
+        this._fontBytes = null;
         try {
           const resp = await fetch('./fonts/OPPOSans4.ttf', { credentials: 'omit' });
           if (resp.ok) {
             const buf = await resp.arrayBuffer();
-            const bytes = new Uint8Array(buf);
-            const chunks = [];
-            const step = 0x8000;
-            for (let i = 0; i < bytes.length; i += step) {
-              chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + step)));
+            if (buf && buf.byteLength > 0) {
+              this._fontBytes = new Uint8Array(buf);
+              return this._fontBytes.byteLength;
             }
-            return btoa(chunks.join(''));
           }
         } catch (e) {
           console.warn('fetch OPPOSans4.ttf failed:', e);
         }
-        if (!this.hasTauri()) return '';
+        if (!this.hasTauri()) return 0;
         try {
-          const b64 = await window.__TAURI_INTERNALS__.invoke('load_system_cjk_font', {});
-          return typeof b64 === 'string' ? b64 : '';
+          const res = await window.__TAURI_INTERNALS__.invoke('load_system_cjk_font', {});
+          if (res instanceof ArrayBuffer && res.byteLength > 0) {
+            this._fontBytes = new Uint8Array(res);
+            return this._fontBytes.byteLength;
+          }
+          if (ArrayBuffer.isView(res) && res.byteLength > 0) {
+            this._fontBytes = new Uint8Array(res.buffer, res.byteOffset, res.byteLength);
+            return this._fontBytes.byteLength;
+          }
+          if (Array.isArray(res) && res.length > 0) {
+            this._fontBytes = new Uint8Array(res);
+            return this._fontBytes.byteLength;
+          }
         } catch (e) {
           console.warn('load_system_cjk_font failed:', e);
-          return '';
+        }
+        return 0;
+      },
+      _copyUint8(bytes, writeWord8, writeByte) {
+        if (!bytes || bytes.byteLength === 0) return;
+        const len = bytes.byteLength;
+        const aligned32 = len - (len % 32);
+        const view = new DataView(bytes.buffer, bytes.byteOffset, len);
+        for (let i = 0; i < aligned32; i += 32) {
+          writeWord8(
+            i,
+            view.getInt32(i, true),
+            view.getInt32(i + 4, true),
+            view.getInt32(i + 8, true),
+            view.getInt32(i + 12, true),
+            view.getInt32(i + 16, true),
+            view.getInt32(i + 20, true),
+            view.getInt32(i + 24, true),
+            view.getInt32(i + 28, true)
+          );
+        }
+        for (let i = aligned32; i < len; i++) {
+          writeByte(i, bytes[i]);
+        }
+      },
+      copyPreparedFontBytes(writeWord8, writeByte) {
+        const bytes = this._fontBytes;
+        this._fontBytes = null;
+        this._copyUint8(bytes, writeWord8, writeByte);
+      },
+      async prepareCoverBytes(path) {
+        if (!this.hasTauri() || !path) return '0:0';
+        try {
+          const res = await window.__TAURI_INTERNALS__.invoke('load_project_cover', { path });
+          let u8 = null;
+          if (res instanceof ArrayBuffer && res.byteLength > 0) {
+            u8 = new Uint8Array(res);
+          } else if (ArrayBuffer.isView(res) && res.byteLength > 0) {
+            u8 = new Uint8Array(res.buffer, res.byteOffset, res.byteLength);
+          } else if (Array.isArray(res) && res.length > 0) {
+            u8 = new Uint8Array(res);
+          }
+          if (!u8 || u8.byteLength === 0) return '0:0';
+          const id = this._nextBufferId++;
+          this._binaryBuffers.set(id, u8);
+          return id + ':' + u8.byteLength;
+        } catch (e) {
+          return '0:0';
+        }
+      },
+      copyPreparedBuffer(id, writeWord8, writeByte) {
+        const bytes = this._binaryBuffers.get(id);
+        this._binaryBuffers.delete(id);
+        this._copyUint8(bytes, writeWord8, writeByte);
+      },
+      listenSyncProgress(onPayloadJson) {
+        const id = this._nextListenerId++;
+        if (window.__TAURI__ && window.__TAURI__.event && typeof window.__TAURI__.event.listen === 'function') {
+          const entry = { disposed: false, unlisten: null };
+          this._syncProgressListeners.set(id, entry);
+          window.__TAURI__.event.listen('sync-progress', (ev) => {
+            if (!entry.disposed && ev && ev.payload !== undefined) {
+              try {
+                onPayloadJson(JSON.stringify(ev.payload));
+              } catch (e) {
+                console.warn('sync-progress callback error:', e);
+              }
+            }
+          }).then((fn) => {
+            if (entry.disposed) {
+              try { fn(); } catch (_) {}
+            } else {
+              entry.unlisten = fn;
+            }
+          }).catch((e) => console.warn('listen sync-progress failed:', e));
+        }
+        return id;
+      },
+      unlistenSyncProgress(id) {
+        const entry = this._syncProgressListeners.get(id);
+        if (entry) {
+          entry.disposed = true;
+          this._syncProgressListeners.delete(id);
+          if (entry.unlisten) {
+            try { entry.unlisten(); } catch (_) {}
+          }
+        }
+      },
+      listenShortcuts(onAction) {
+        const id = this._nextListenerId++;
+        const handler = (e) => {
+          const mod = e.metaKey || e.ctrlKey;
+          const key = (e.key || '').toLowerCase();
+          if (mod && key === 'f') {
+            e.preventDefault();
+            try { onAction('focus_search'); } catch (_) {}
+          } else if (mod && key === 'r') {
+            e.preventDefault();
+            try { onAction('sync_now'); } catch (_) {}
+          } else if (key === 'escape') {
+            try { onAction('escape'); } catch (_) {}
+          }
+        };
+        window.addEventListener('keydown', handler, true);
+        this._shortcutListeners.set(id, handler);
+        return id;
+      },
+      unlistenShortcuts(id) {
+        const handler = this._shortcutListeners.get(id);
+        if (handler) {
+          window.removeEventListener('keydown', handler, true);
+          this._shortcutListeners.delete(id);
         }
       },
       hideSplash() {

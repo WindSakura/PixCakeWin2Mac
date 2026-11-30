@@ -1,15 +1,22 @@
 use crate::config::{atomic_write_json, current_os_name, HubConfig, LocalConfig, RuntimePaths};
 use crate::db::{compute_project_fingerprint, list_local_projects, LocalProjectEntry};
-use crate::paths::TargetOs;
+use crate::paths::{
+    detect_unmapped_prefixes, extract_workspace_relative, parent_dir_string, resolve_local_file,
+    split_project_paths, translate_path, TargetOs,
+};
 use crate::snapshot::{
-    export_snapshot, import_snapshot, verify_snapshot, ImportOptions, ImportOutcome,
+    export_snapshot, import_snapshot, is_ephemeral_cache_path, verify_snapshot, ImportOptions,
+    ImportOutcome, SnapshotManifest,
 };
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
+
+static COVER_PATH_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -97,6 +104,59 @@ pub struct SyncedProjectView {
     pub status_detail: String,
     #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub unmapped_prefixes: Vec<String>,
+    #[serde(default)]
+    pub remote_thumbnail_count: i64,
+    #[serde(default)]
+    pub remote_edited_count: i64,
+    #[serde(default)]
+    pub remote_star_count: i64,
+    #[serde(default)]
+    pub cover_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryRevView {
+    pub rev_id: String,
+    pub parent_rev: Option<String>,
+    pub source_device_name: String,
+    pub source_os: String,
+    pub created_utc: String,
+    pub snapshot_dir_name: String,
+    pub is_current_head: bool,
+    pub snapshot_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDetailInfo {
+    pub project_id: i64,
+    pub account: String,
+    pub name: String,
+    pub cover_path: Option<String>,
+    pub has_local: bool,
+    pub has_remote: bool,
+    pub local_thumbnail_count: i64,
+    pub local_edited_count: i64,
+    pub local_star_count: i64,
+    pub local_updated_ms: i64,
+    pub remote_thumbnail_count: i64,
+    pub remote_edited_count: i64,
+    pub remote_star_count: i64,
+    pub remote_updated_utc: Option<String>,
+    pub remote_source_os: Option<String>,
+    pub remote_source_device: Option<String>,
+    pub remote_rev_id: Option<String>,
+    pub windows_root_path: Option<String>,
+    pub mac_root_path: Option<String>,
+    pub local_root_path: Option<String>,
+    pub local_root_exists: bool,
+    pub missing_originals: Vec<String>,
+    pub missing_originals_total: usize,
+    pub unmapped_prefixes: Vec<String>,
+    pub history: Vec<HistoryRevView>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -161,6 +221,110 @@ pub fn load_hub_heads(hub_dir: &Path) -> Vec<HubProjectHead> {
     out
 }
 
+fn is_image_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "webp"))
+        .unwrap_or(false)
+}
+
+fn find_first_cover_in_dir(dir: &Path) -> Option<String> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_image_ext(p))
+        .collect();
+    entries.sort();
+    entries
+        .into_iter()
+        .next()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+fn resolve_cover_path(
+    local_cfg: &LocalConfig,
+    hub_dir: &Path,
+    local: Option<&LocalProjectEntry>,
+    remote: Option<&HubProjectHead>,
+) -> Option<String> {
+    let icon_key = local
+        .and_then(|l| l.index_row.get("projectIcon").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let remote_snap = remote.map(|r| r.snapshot_dir_name.as_str()).unwrap_or("");
+    let acc_pid = local
+        .map(|l| format!("{}:{}", l.account, l.project_id))
+        .or_else(|| remote.map(|r| format!("{}:{}", r.account, r.project_id)))
+        .unwrap_or_default();
+    let cache_key = format!(
+        "{}|{}|{}|{}|{}",
+        acc_pid,
+        local_cfg.pixcake_data_dir,
+        hub_dir.display(),
+        icon_key,
+        remote_snap
+    );
+    let cache = COVER_PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key)
+        .cloned()
+    {
+        return hit;
+    }
+
+    let ws_root = local_cfg
+        .pixcake_workspace_dir
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&local_cfg.pixcake_data_dir));
+
+    let mut found: Option<String> = None;
+    if let Some(l) = local {
+        let proj_ws = ws_root
+            .join("project")
+            .join(&l.account)
+            .join(l.project_id.to_string());
+        if let Some(icon_str) = l.index_row.get("projectIcon").and_then(|v| v.as_str()) {
+            for item in icon_str.split(',') {
+                if let Some(rel) = extract_workspace_relative(item.trim(), &l.account, l.project_id)
+                {
+                    let cand = proj_ws.join(&rel);
+                    if cand.is_file() && is_image_ext(&cand) {
+                        found = Some(cand.to_string_lossy().into_owned());
+                        break;
+                    }
+                }
+            }
+        }
+        if found.is_none() {
+            found = find_first_cover_in_dir(&proj_ws.join("albumnThumbnail"));
+        }
+    }
+
+    if found.is_none() {
+        if let Some(r) = remote {
+            let snap_ws = hub_project_dir(hub_dir, &r.account, r.project_id)
+                .join("snapshots")
+                .join(&r.snapshot_dir_name)
+                .join("workspace/albumnThumbnail");
+            found = find_first_cover_in_dir(&snap_ws);
+        }
+    }
+
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 512 {
+        guard.clear();
+    }
+    guard.insert(cache_key, found.clone());
+    found
+}
+
 pub fn scan_projects(
     local_cfg: &LocalConfig,
     hub_cfg: &HubConfig,
@@ -200,6 +364,7 @@ pub fn scan_projects(
         match (local, remote) {
             (Some(l), Some(r)) => {
                 let auto_sync = hub_cfg.is_project_auto_sync(l.project_id);
+                let cover_path = resolve_cover_path(local_cfg, hub_dir, Some(l), Some(r));
                 if !l.has_project_db {
                     views.push(SyncedProjectView {
                         project_id: l.project_id,
@@ -213,7 +378,7 @@ pub fn scan_projects(
                         edited_count: r.edited_count,
                         star_count: r.star_count,
                         local_updated_ms: l.update_time,
-                        remote_updated_utc: Some(r.updated_utc.clone()),
+                        remote_updated_utc: Some(format_rfc3339_local(&r.updated_utc)),
                         remote_source_os: Some(r.source_os.clone()),
                         remote_source_device: Some(r.source_device_name.clone()),
                         remote_rev_id: Some(r.rev_id.clone()),
@@ -221,6 +386,11 @@ pub fn scan_projects(
                         app_version: l.app_version.clone().or_else(|| r.app_version.clone()),
                         status_detail: "本机项目数据库缺失".into(),
                         last_error: None,
+                        unmapped_prefixes: Vec::new(),
+                        remote_thumbnail_count: r.thumbnail_count,
+                        remote_edited_count: r.edited_count,
+                        remote_star_count: r.star_count,
+                        cover_path,
                     });
                     continue;
                 }
@@ -271,7 +441,7 @@ pub fn scan_projects(
                     edited_count: l.edited_count,
                     star_count: l.star_count,
                     local_updated_ms: l.update_time,
-                    remote_updated_utc: Some(r.updated_utc.clone()),
+                    remote_updated_utc: Some(format_rfc3339_local(&r.updated_utc)),
                     remote_source_os: Some(r.source_os.clone()),
                     remote_source_device: Some(r.source_device_name.clone()),
                     remote_rev_id: Some(r.rev_id.clone()),
@@ -279,6 +449,11 @@ pub fn scan_projects(
                     app_version: l.app_version.clone(),
                     status_detail: detail,
                     last_error: None,
+                    unmapped_prefixes: Vec::new(),
+                    remote_thumbnail_count: r.thumbnail_count,
+                    remote_edited_count: r.edited_count,
+                    remote_star_count: r.star_count,
+                    cover_path,
                 });
             }
             (Some(l), None) => {
@@ -288,6 +463,7 @@ pub fn scan_projects(
                 } else {
                     (SyncStatus::LocalOnly, "仅存在于本机，尚未推送到同步仓".to_string())
                 };
+                let cover_path = resolve_cover_path(local_cfg, hub_dir, Some(l), None);
                 views.push(SyncedProjectView {
                     project_id: l.project_id,
                     account: l.account.clone(),
@@ -308,6 +484,11 @@ pub fn scan_projects(
                     app_version: l.app_version.clone(),
                     status_detail: detail,
                     last_error: None,
+                    unmapped_prefixes: Vec::new(),
+                    remote_thumbnail_count: 0,
+                    remote_edited_count: 0,
+                    remote_star_count: 0,
+                    cover_path,
                 });
             }
             (None, Some(r)) => {
@@ -323,6 +504,7 @@ pub fn scan_projects(
                         format!("同步仓项目（来自 {}），可一键导入本机", r.source_os),
                     )
                 };
+                let cover_path = resolve_cover_path(local_cfg, hub_dir, None, Some(r));
                 views.push(SyncedProjectView {
                     project_id: r.project_id,
                     account: r.account.clone(),
@@ -335,7 +517,7 @@ pub fn scan_projects(
                     edited_count: r.edited_count,
                     star_count: r.star_count,
                     local_updated_ms: 0,
-                    remote_updated_utc: Some(r.updated_utc.clone()),
+                    remote_updated_utc: Some(format_rfc3339_local(&r.updated_utc)),
                     remote_source_os: Some(r.source_os.clone()),
                     remote_source_device: Some(r.source_device_name.clone()),
                     remote_rev_id: Some(r.rev_id.clone()),
@@ -343,6 +525,11 @@ pub fn scan_projects(
                     app_version: r.app_version.clone(),
                     status_detail: detail,
                     last_error: None,
+                    unmapped_prefixes: Vec::new(),
+                    remote_thumbnail_count: r.thumbnail_count,
+                    remote_edited_count: r.edited_count,
+                    remote_star_count: r.star_count,
+                    cover_path,
                 });
             }
             (None, None) => {}
@@ -664,4 +851,295 @@ pub fn resolve_conflict(
             Ok(format!("已采用对端版本并自动备份原项目：{bak}"))
         }
     }
+}
+
+fn format_rfc3339_local(ts: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(ts)
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|_| ts.chars().take(16).collect::<String>().replace('T', " "))
+}
+
+fn looks_like_file_path(raw: &str) -> bool {
+    let norm = raw.replace('\\', "/");
+    let last = norm.rsplit('/').next().unwrap_or("");
+    if let Some((_, ext)) = last.rsplit_once('.') {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "jpg" | "jpeg" | "png" | "webp" | "tif" | "tiff" | "arw" | "cr2" | "cr3" | "nef" | "dng" | "raf" | "orf" | "rw2" | "heic" | "psd"
+        )
+    } else {
+        false
+    }
+}
+
+/// Inspect rich detail for one project (dual-OS counts, mapped original root path,
+/// missing original file names, and Sync Hub snapshot history).
+pub fn inspect_project_detail(
+    local_cfg: &LocalConfig,
+    hub_cfg: &HubConfig,
+    account: &str,
+    project_id: i64,
+) -> Result<ProjectDetailInfo> {
+    let data_dir = Path::new(&local_cfg.pixcake_data_dir);
+    let hub_dir = Path::new(&local_cfg.sync_hub_dir);
+
+    let local_proj = list_local_projects(data_dir)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|p| p.project_id == project_id && p.account == account);
+
+    let proj_hub = hub_project_dir(hub_dir, account, project_id);
+    let head_file = proj_hub.join("head.json");
+    let remote_head: Option<HubProjectHead> = if head_file.is_file() {
+        fs::read_to_string(&head_file)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+    } else {
+        None
+    };
+
+    let cover_path = resolve_cover_path(
+        local_cfg,
+        hub_dir,
+        local_proj.as_ref(),
+        remote_head.as_ref(),
+    );
+
+    let mut sample_raw_path: Option<String> = local_proj
+        .as_ref()
+        .and_then(|l| l.index_row.get("path").and_then(|v| v.as_str()))
+        .and_then(|raw| split_project_paths(raw, &[]).into_iter().next())
+        .or_else(|| {
+            local_proj
+                .as_ref()
+                .and_then(|l| l.index_row.get("lastSelectImagePath").and_then(|v| v.as_str()))
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+        });
+
+    let mut missing_originals = Vec::new();
+    let mut missing_originals_total = 0usize;
+    let mut missing_raw_paths = Vec::new();
+    let mut history = Vec::new();
+
+    if let Some(ref head) = remote_head {
+        let snap_dir = proj_hub.join("snapshots").join(&head.snapshot_dir_name);
+        let manifest_path = snap_dir.join("manifest.json");
+        if manifest_path.is_file() {
+            if let Ok(text) = fs::read_to_string(&manifest_path) {
+                if let Ok(manifest) = serde_json::from_str::<SnapshotManifest>(&text) {
+                    for entry in &manifest.path_references {
+                        if entry.kind != "original" {
+                            continue;
+                        }
+                        if sample_raw_path.is_none() && !entry.windows_path.trim().is_empty() {
+                            sample_raw_path = Some(entry.windows_path.clone());
+                        }
+                        if entry.state == "copied" || is_ephemeral_cache_path(&entry.windows_path) {
+                            continue;
+                        }
+                        if resolve_local_file(&entry.windows_path, &hub_cfg.mappings).is_none() {
+                            missing_originals_total += 1;
+                            missing_raw_paths.push(entry.windows_path.clone());
+                            if missing_originals.len() < 40 {
+                                let norm = entry.windows_path.replace('\\', "/");
+                                let display = norm
+                                    .rsplit('/')
+                                    .next()
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(&norm)
+                                    .to_string();
+                                if !missing_originals.contains(&display) {
+                                    missing_originals.push(display);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let snaps_root = proj_hub.join("snapshots");
+        let mut seen_rev = std::collections::HashSet::new();
+        for rec in &head.history {
+            if !seen_rev.insert(rec.rev_id.clone()) {
+                continue;
+            }
+            history.push(HistoryRevView {
+                rev_id: rec.rev_id.clone(),
+                parent_rev: rec.parent_rev.clone(),
+                source_device_name: rec.source_device_name.clone(),
+                source_os: rec.source_os.clone(),
+                created_utc: format_rfc3339_local(&rec.created_utc),
+                snapshot_dir_name: rec.snapshot_dir_name.clone(),
+                is_current_head: rec.rev_id == head.rev_id,
+                snapshot_available: snaps_root.join(&rec.snapshot_dir_name).is_dir(),
+            });
+        }
+        if seen_rev.insert(head.rev_id.clone()) {
+            history.insert(
+                0,
+                HistoryRevView {
+                    rev_id: head.rev_id.clone(),
+                    parent_rev: head.parent_rev.clone(),
+                    source_device_name: head.source_device_name.clone(),
+                    source_os: head.source_os.clone(),
+                    created_utc: format_rfc3339_local(&head.updated_utc),
+                    snapshot_dir_name: head.snapshot_dir_name.clone(),
+                    is_current_head: true,
+                    snapshot_available: snaps_root.join(&head.snapshot_dir_name).is_dir(),
+                },
+            );
+        }
+    }
+
+    let root_candidate = sample_raw_path.as_deref().map(|p| {
+        if looks_like_file_path(p) {
+            parent_dir_string(p).unwrap_or_else(|| p.to_string())
+        } else {
+            p.to_string()
+        }
+    });
+
+    let windows_root_path = root_candidate
+        .as_deref()
+        .and_then(|p| translate_path(p, TargetOs::Windows, &hub_cfg.mappings));
+    let mac_root_path = root_candidate
+        .as_deref()
+        .and_then(|p| translate_path(p, TargetOs::MacOs, &hub_cfg.mappings));
+    let local_root_path = match TargetOs::current() {
+        TargetOs::Windows => windows_root_path.clone(),
+        TargetOs::MacOs => mac_root_path.clone(),
+    };
+    let local_root_exists = local_root_path
+        .as_deref()
+        .map(|p| Path::new(p).exists())
+        .unwrap_or(false);
+
+    let unmapped_prefixes =
+        detect_unmapped_prefixes(&missing_raw_paths, TargetOs::current(), &hub_cfg.mappings);
+
+    let name = local_proj
+        .as_ref()
+        .map(|l| l.name.clone())
+        .or_else(|| remote_head.as_ref().map(|r| r.project_name.clone()))
+        .unwrap_or_else(|| format!("项目 {project_id}"));
+
+    Ok(ProjectDetailInfo {
+        project_id,
+        account: account.to_string(),
+        name,
+        cover_path,
+        has_local: local_proj.is_some(),
+        has_remote: remote_head.is_some(),
+        local_thumbnail_count: local_proj.as_ref().map(|l| l.thumbnail_count).unwrap_or(0),
+        local_edited_count: local_proj.as_ref().map(|l| l.edited_count).unwrap_or(0),
+        local_star_count: local_proj.as_ref().map(|l| l.star_count).unwrap_or(0),
+        local_updated_ms: local_proj.as_ref().map(|l| l.update_time).unwrap_or(0),
+        remote_thumbnail_count: remote_head.as_ref().map(|r| r.thumbnail_count).unwrap_or(0),
+        remote_edited_count: remote_head.as_ref().map(|r| r.edited_count).unwrap_or(0),
+        remote_star_count: remote_head.as_ref().map(|r| r.star_count).unwrap_or(0),
+        remote_updated_utc: remote_head.as_ref().map(|r| format_rfc3339_local(&r.updated_utc)),
+        remote_source_os: remote_head.as_ref().map(|r| r.source_os.clone()),
+        remote_source_device: remote_head.as_ref().map(|r| r.source_device_name.clone()),
+        remote_rev_id: remote_head.as_ref().map(|r| r.rev_id.clone()),
+        windows_root_path,
+        mac_root_path,
+        local_root_path,
+        local_root_exists,
+        missing_originals,
+        missing_originals_total,
+        unmapped_prefixes,
+        history,
+    })
+}
+
+/// Restore a specific historical snapshot revision from Sync Hub into local PixCake
+/// (generates a transactional backup before modifying local databases).
+pub fn restore_project_revision(
+    paths: &RuntimePaths,
+    local_cfg: &LocalConfig,
+    hub_cfg: &HubConfig,
+    account: &str,
+    project_id: i64,
+    rev_id: &str,
+    allow_missing: bool,
+    skip_process_check: bool,
+) -> Result<ImportOutcome> {
+    if !skip_process_check {
+        crate::process::ensure_pixcake_closed()?;
+    }
+
+    let data_dir = Path::new(&local_cfg.pixcake_data_dir);
+    let hub_dir = Path::new(&local_cfg.sync_hub_dir);
+    let proj_hub = hub_project_dir(hub_dir, account, project_id);
+    let head_file = proj_hub.join("head.json");
+    if !head_file.is_file() {
+        return Err(anyhow!("同步仓中不存在项目 {account}/{project_id}"));
+    }
+    let head: HubProjectHead = serde_json::from_str(&fs::read_to_string(&head_file)?)?;
+    let (snap_dir_name, target_fp) = if head.rev_id == rev_id {
+        (head.snapshot_dir_name.clone(), head.content_fingerprint.clone())
+    } else if let Some(rec) = head.history.iter().find(|r| r.rev_id == rev_id) {
+        (rec.snapshot_dir_name.clone(), rec.content_fingerprint.clone())
+    } else {
+        return Err(anyhow!("未在同步仓历史中找到版本 {rev_id}"));
+    };
+
+    let snap_dir = proj_hub.join("snapshots").join(&snap_dir_name);
+    if !snap_dir.is_dir() {
+        return Err(anyhow!(
+            "该历史快照已被清理，目录不存在：{}",
+            snap_dir.display()
+        ));
+    }
+
+    let local_exists = list_local_projects(data_dir)?
+        .into_iter()
+        .any(|p| p.project_id == project_id && p.account == account);
+
+    let journal_root = if paths.portable {
+        Some(paths.app_dir.join("backups"))
+    } else {
+        None
+    };
+
+    let outcome = import_snapshot(
+        &snap_dir,
+        data_dir,
+        &hub_cfg.mappings,
+        &ImportOptions {
+            account_override: Some(account),
+            workspace_override: local_cfg.pixcake_workspace_dir.as_deref().map(Path::new),
+            apply: true,
+            allow_missing,
+            allow_update: local_exists,
+            journal_root: journal_root.as_deref(),
+            skip_process_check,
+        },
+    )?;
+
+    let refreshed_fp = list_local_projects(data_dir)?
+        .into_iter()
+        .find(|p| p.project_id == project_id && p.account == account)
+        .and_then(|lp| compute_project_fingerprint(&lp).ok())
+        .unwrap_or(target_fp);
+
+    let mut local_state = load_local_sync_state(paths);
+    local_state.projects.insert(
+        state_key(account, project_id),
+        ProjectSyncMarker {
+            project_id,
+            account: account.to_string(),
+            last_synced_rev: rev_id.to_string(),
+            last_synced_fingerprint: refreshed_fp,
+            last_synced_utc: chrono::Utc::now().to_rfc3339(),
+        },
+    );
+    save_local_sync_state(paths, &local_state)?;
+    Ok(outcome)
 }

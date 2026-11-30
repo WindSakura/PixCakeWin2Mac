@@ -1,7 +1,11 @@
 package ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,15 +16,21 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -30,13 +40,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import bridge.TauriBridge
 import io.github.suqi8.coui.kmp.basic.BasicComponent
@@ -61,6 +79,7 @@ import io.github.suqi8.coui.kmp.basic.TagViewDefaults
 import io.github.suqi8.coui.kmp.basic.Text
 import io.github.suqi8.coui.kmp.basic.TextButton
 import io.github.suqi8.coui.kmp.basic.TextField
+import io.github.suqi8.coui.kmp.basic.ToolbarTextButton
 import io.github.suqi8.coui.kmp.basic.TopTips
 import io.github.suqi8.coui.kmp.blur.MaterialBlurDefaults
 import io.github.suqi8.coui.kmp.blur.layerBackdrop
@@ -72,14 +91,18 @@ import io.github.suqi8.coui.kmp.icon.extended.Close
 import io.github.suqi8.coui.kmp.icon.extended.Delete
 import io.github.suqi8.coui.kmp.icon.extended.Download
 import io.github.suqi8.coui.kmp.icon.extended.Folder
+import io.github.suqi8.coui.kmp.icon.extended.GridView
+import io.github.suqi8.coui.kmp.icon.extended.ListView
 import io.github.suqi8.coui.kmp.icon.extended.Ok
 import io.github.suqi8.coui.kmp.icon.extended.Pause
 import io.github.suqi8.coui.kmp.icon.extended.Photos
 import io.github.suqi8.coui.kmp.icon.extended.Play
 import io.github.suqi8.coui.kmp.icon.extended.Recent
 import io.github.suqi8.coui.kmp.icon.extended.Refresh
+import io.github.suqi8.coui.kmp.icon.extended.Search
 import io.github.suqi8.coui.kmp.icon.extended.SelectAll
 import io.github.suqi8.coui.kmp.icon.extended.Settings
+import io.github.suqi8.coui.kmp.icon.extended.Sort
 import io.github.suqi8.coui.kmp.icon.extended.Undo
 import io.github.suqi8.coui.kmp.icon.extended.UploadCloud
 import io.github.suqi8.coui.kmp.layout.DialogButtonBar
@@ -102,7 +125,13 @@ import model.HubConfig
 import model.LocalConfig
 import model.MappingCheckResult
 import model.PathMappingRule
+import model.ProjectDetailInfo
+import model.StorageStats
+import model.SyncProgressEvent
 import model.SyncedProjectView
+import org.jetbrains.skia.Image as SkiaImage
+import kotlin.math.abs
+import kotlin.math.round
 
 private enum class AppTab(val label: String, val icon: ImageVector) {
     Projects("项目", COUIIcons.Photos),
@@ -150,10 +179,44 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
     var errorBanner by remember { mutableStateOf<String?>(null) }
     var selectionMode by remember { mutableStateOf(false) }
     var selectedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var syncProgress by remember { mutableStateOf<SyncProgressEvent?>(null) }
+    var pendingQuickMapPrefix by remember { mutableStateOf<String?>(null) }
+    var searchFocusTick by remember { mutableStateOf(0) }
+    var escapeTick by remember { mutableStateOf(0) }
 
     val pagerState = rememberPagerState(pageCount = { AppTab.entries.size })
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+
+    DisposableEffect(Unit) {
+        val listenerId = TauriBridge.listenSyncProgress { ev ->
+            syncProgress = if (ev.active && ev.total > 0) ev else null
+        }
+        onDispose {
+            TauriBridge.unlistenSyncProgress(listenerId)
+        }
+    }
+
+    fun openQuickAddMapping(prefix: String) {
+        pendingQuickMapPrefix = prefix
+        scope.launch {
+            pagerState.animateScrollToPage(AppTab.Settings.ordinal)
+        }
+    }
+
+    fun pickFolder(title: String, defaultPath: String?, onPicked: (String) -> Unit) {
+        scope.launch {
+            TauriBridge.pickFolder(title = title, defaultPath = defaultPath)
+                .onSuccess { picked ->
+                    if (!picked.isNullOrBlank()) {
+                        onPicked(picked)
+                    }
+                }
+                .onFailure {
+                    snackbarHostState.showSnackbar("打开文件夹选择器失败：${it.message}")
+                }
+        }
+    }
 
     fun exitSelectionMode() {
         selectionMode = false
@@ -215,7 +278,29 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                     snackbarHostState.showSnackbar("同步扫描已完成")
                 }
                 .onFailure { snackbarHostState.showSnackbar("同步失败：${it.message}") }
+            syncProgress = null
             busy = false
+        }
+    }
+
+    DisposableEffect(Unit) {
+        val shortcutId = TauriBridge.listenShortcuts { action ->
+            when (action) {
+                "focus_search" -> {
+                    scope.launch { pagerState.animateScrollToPage(AppTab.Projects.ordinal) }
+                    searchFocusTick += 1
+                }
+                "sync_now" -> triggerSync()
+                "escape" -> {
+                    if (selectionMode) {
+                        exitSelectionMode()
+                    }
+                    escapeTick += 1
+                }
+            }
+        }
+        onDispose {
+            TauriBridge.unlistenShortcuts(shortcutId)
         }
     }
 
@@ -248,11 +333,21 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
             modifier = Modifier.fillMaxSize(),
             snackbarHost = { SnackbarHost(state = snackbarHostState) },
             bottomBar = {
-                CompositionLocalProvider(LocalMaterialBackdrop provides barMaterialBackdrop) {
-                    Box(
-                        modifier = Modifier.fillMaxWidth(),
-                        contentAlignment = Alignment.BottomCenter,
-                    ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    val activeProgress = syncProgress?.takeIf { it.active && it.total > 0 }
+                    AnimatedVisibility(visible = activeProgress != null) {
+                        activeProgress?.let { p ->
+                            SyncProgressBanner(progress = p)
+                        }
+                    }
+                    CompositionLocalProvider(LocalMaterialBackdrop provides barMaterialBackdrop) {
+                        Box(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentAlignment = Alignment.BottomCenter,
+                        ) {
                         FloatingNavigationBar(
                             visible = !selectionMode,
                             expansionVisible = !selectionMode,
@@ -339,7 +434,7 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                             )
                             FloatingEditToolbarItem(
                                 onClick = {
-                                    val refs = pushableSelected.map { it.account to it.projectId }
+                                    val refs = pushableSelected.map { Triple(it.account, it.projectId, it.name) }
                                     if (refs.isEmpty() || busy) return@FloatingEditToolbarItem
                                     scope.launch {
                                         busy = true
@@ -349,7 +444,11 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                                 snackbarHostState.showSnackbar(msg)
                                                 refreshAll()
                                             }
-                                            .onFailure { snackbarHostState.showSnackbar("批量推送失败：${it.message}") }
+                                            .onFailure {
+                                                snackbarHostState.showSnackbar("批量推送失败：${it.message}")
+                                                refreshAll()
+                                            }
+                                        syncProgress = null
                                         busy = false
                                     }
                                 },
@@ -359,7 +458,7 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                             )
                             FloatingEditToolbarItem(
                                 onClick = {
-                                    val refs = pullableSelected.map { it.account to it.projectId }
+                                    val refs = pullableSelected.map { Triple(it.account, it.projectId, it.name) }
                                     if (refs.isEmpty() || busy) return@FloatingEditToolbarItem
                                     scope.launch {
                                         busy = true
@@ -369,7 +468,11 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                                 snackbarHostState.showSnackbar(msg)
                                                 refreshAll()
                                             }
-                                            .onFailure { snackbarHostState.showSnackbar("批量拉取失败：${it.message}") }
+                                            .onFailure {
+                                                snackbarHostState.showSnackbar("批量拉取失败：${it.message}")
+                                                refreshAll()
+                                            }
+                                        syncProgress = null
                                         busy = false
                                     }
                                 },
@@ -379,6 +482,7 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                             )
                         }
                     }
+                }
                 }
             },
         ) { innerPadding ->
@@ -400,9 +504,12 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                             AppTab.Projects -> ProjectsPage(
                                 status = status,
                                 busy = busy,
+                                syncProgress = syncProgress,
                                 errorBanner = errorBanner,
                                 selectionMode = selectionMode,
                                 selectedKeys = selectedKeys,
+                                searchFocusTick = searchFocusTick,
+                                escapeTick = escapeTick,
                                 onEnterSelection = { initialKey ->
                                     selectionMode = true
                                     selectedKeys = if (initialKey != null) setOf(initialKey) else emptySet()
@@ -438,22 +545,25 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                             .onFailure { snackbarHostState.showSnackbar("保存失败：${it.message}") }
                                     }
                                 },
-                                onPush = { proj ->
+                                onPush = { proj, force ->
                                     scope.launch {
                                         busy = true
-                                        TauriBridge.pushProject(proj.account, proj.projectId, false)
+                                        TauriBridge.pushProject(proj.account, proj.projectId, force)
                                             .onSuccess { msg ->
                                                 snackbarHostState.showSnackbar(msg)
                                                 refreshAll()
                                             }
-                                            .onFailure { snackbarHostState.showSnackbar("推送失败：${it.message}") }
+                                            .onFailure {
+                                                snackbarHostState.showSnackbar("推送失败：${it.message}")
+                                                refreshAll()
+                                            }
                                         busy = false
                                     }
                                 },
-                                onPull = { proj, allowMissing ->
+                                onPull = { proj, force, allowMissing ->
                                     scope.launch {
                                         busy = true
-                                        TauriBridge.pullProject(proj.account, proj.projectId, false, allowMissing)
+                                        TauriBridge.pullProject(proj.account, proj.projectId, force, allowMissing)
                                             .onSuccess { msg ->
                                                 snackbarHostState.showSnackbar(msg)
                                                 refreshAll()
@@ -477,6 +587,28 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                         busy = false
                                     }
                                 },
+                                onRestoreRevision = { account, projectId, revId, allowMissing ->
+                                    scope.launch {
+                                        busy = true
+                                        TauriBridge.restoreProjectRevision(account, projectId, revId, allowMissing)
+                                            .onSuccess { msg ->
+                                                snackbarHostState.showSnackbar(msg)
+                                                refreshAll()
+                                            }
+                                            .onFailure {
+                                                snackbarHostState.showSnackbar("恢复历史版本失败：${it.message}")
+                                                refreshAll()
+                                            }
+                                        busy = false
+                                    }
+                                },
+                                onOpenFolder = { path ->
+                                    scope.launch {
+                                        TauriBridge.openPathInFinder(path)
+                                            .onFailure { snackbarHostState.showSnackbar("打开目录失败：${it.message}") }
+                                    }
+                                },
+                                onQuickAddMapping = { prefix -> openQuickAddMapping(prefix) },
                             )
 
                             AppTab.Activity -> ActivityPage(
@@ -501,6 +633,7 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
 
                             AppTab.Backups -> BackupsPage(
                                 backups = status.backups,
+                                storageStats = status.storageStats,
                                 pixcakeRunning = status.pixcakeRunning,
                                 onRollback = { item ->
                                     scope.launch {
@@ -533,6 +666,11 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                 localCfg = localCfg,
                                 hubCfg = hubCfg,
                                 mappingChecks = mappingChecks,
+                                pendingQuickMapPrefix = pendingQuickMapPrefix,
+                                onConsumeQuickMapPrefix = { pendingQuickMapPrefix = null },
+                                onPickFolder = { title, defaultPath, onPicked ->
+                                    pickFolder(title, defaultPath, onPicked)
+                                },
                                 onSave = { newLocal, newHub ->
                                     scope.launch {
                                         TauriBridge.saveConfigs(newLocal, newHub)
@@ -569,18 +707,238 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
 private enum class ProjectFilter(val label: String) {
     All("全部"),
     Pending("待同步"),
-    Failed("失败"),
-    Conflict("冲突"),
+    Issues("冲突/失败"),
     Synced("已同步"),
+}
+
+private enum class ProjectSort(val label: String) {
+    Priority("异常优先"),
+    Recent("最近修改"),
+    Photos("照片数量"),
+}
+
+private fun formatOsLabel(os: String): String = when (os.lowercase()) {
+    "macos" -> "macOS"
+    "windows" -> "Windows"
+    "linux" -> "Linux"
+    else -> os
+}
+
+private val coverBitmapCache = LinkedHashMap<String, ImageBitmap>()
+private val coverFailedPaths = HashSet<String>()
+
+private fun formatBytes(bytes: Long): String {
+    if (bytes <= 0L) return "0 B"
+    val kb = 1024.0
+    val mb = kb * 1024.0
+    val gb = mb * 1024.0
+    fun oneDecimal(v: Double): String {
+        val tenths = round(v * 10.0).toLong()
+        return "${tenths / 10}.${tenths % 10}"
+    }
+    return when {
+        bytes >= gb -> "${oneDecimal(bytes / gb)} GB"
+        bytes >= mb -> "${oneDecimal(bytes / mb)} MB"
+        bytes >= kb -> "${oneDecimal(bytes / kb)} KB"
+        else -> "$bytes B"
+    }
+}
+
+private fun coverFallbackLabel(name: String, projectId: Long): String {
+    val letters = name.filter { it.isLetter() || it.code in 0x4E00..0x9FFF }
+    return when {
+        letters.length >= 2 -> letters.take(2)
+        letters.isNotEmpty() -> letters
+        else -> (projectId % 100).toString().padStart(2, '0')
+    }
+}
+
+@Composable
+private fun ProjectCoverThumb(
+    coverPath: String?,
+    name: String,
+    projectId: Long,
+    size: Dp,
+) {
+    val colors = COUITheme.colorScheme
+    var bitmap by remember(coverPath) { mutableStateOf(coverPath?.let { coverBitmapCache[it] }) }
+
+    LaunchedEffect(coverPath) {
+        if (coverPath.isNullOrBlank() || bitmap != null || coverPath in coverFailedPaths) {
+            return@LaunchedEffect
+        }
+        val bytes = TauriBridge.loadProjectCoverBytes(coverPath)
+        val decoded = if (bytes != null && bytes.isNotEmpty()) {
+            runCatching { SkiaImage.makeFromEncoded(bytes).toComposeImageBitmap() }.getOrNull()
+        } else {
+            null
+        }
+        if (decoded != null) {
+            if (coverBitmapCache.size >= 120) {
+                val oldest = coverBitmapCache.keys.firstOrNull()
+                if (oldest != null) coverBitmapCache.remove(oldest)
+            }
+            coverBitmapCache[coverPath] = decoded
+            bitmap = decoded
+        } else {
+            coverFailedPaths.add(coverPath)
+        }
+    }
+
+    val tint = when (abs(name.hashCode() + projectId.hashCode()) % 3) {
+        0 -> colors.primary
+        1 -> colors.success
+        else -> colors.orange
+    }
+    val corner = if (size <= 40.dp) 10.dp else 12.dp
+
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(RoundedCornerShape(corner))
+            .background(tint.copy(alpha = 0.16f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        val bmp = bitmap
+        if (bmp != null) {
+            Image(
+                bitmap = bmp,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Text(
+                text = coverFallbackLabel(name, projectId),
+                style = if (size <= 40.dp) COUITheme.textStyles.bodyXS else COUITheme.textStyles.bodyS,
+                fontWeight = FontWeight.SemiBold,
+                color = tint,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SyncProgressBanner(progress: SyncProgressEvent) {
+    val colors = COUITheme.colorScheme
+    val rawRatio = (progress.current.toFloat() / progress.total.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+    val animatedRatio by animateFloatAsState(targetValue = rawRatio)
+    val percent = (rawRatio * 100f).toInt().coerceIn(0, 100)
+    val actionLabel = when (progress.operation) {
+        "batch_push" -> "正在批量推送"
+        "batch_pull" -> "正在批量拉取"
+        else -> if (progress.phase == "pushing") "正在自动推送" else "正在自动拉取"
+    }
+
+    Card(
+        modifier = Modifier
+            .widthIn(max = 560.dp)
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .padding(bottom = 8.dp),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (progress.projectName.isNotBlank()) {
+                        "$actionLabel · ${progress.projectName}"
+                    } else {
+                        actionLabel
+                    },
+                    style = COUITheme.textStyles.bodyS,
+                    fontWeight = FontWeight.Medium,
+                    color = colors.labelPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 10.dp),
+                )
+                Text(
+                    text = "${progress.current} / ${progress.total} · $percent%",
+                    style = COUITheme.textStyles.bodyXS,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.primary,
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(subtleSurfaceColor(darkAlpha = 0.12f, lightAlpha = 0.08f)),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(animatedRatio.coerceAtLeast(0.04f))
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(colors.primary),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun UnmappedDriveCard(
+    prefixes: List<String>,
+    onQuickAddMapping: (String) -> Unit,
+) {
+    val colors = COUITheme.colorScheme
+    Card(
+        modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 12.dp),
+        colors = CardDefaults.defaultColors(
+            color = lerp(colors.cardBackground, colors.orange, 0.08f),
+        ),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp)) {
+            Text(
+                text = "检测到未映射盘符：${prefixes.joinToString("、")}",
+                style = COUITheme.textStyles.bodyM,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.orange,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "部分待导入项目的原图位于尚未配置的磁盘前缀，点击下方按钮一键补齐路径映射：",
+                style = COUITheme.textStyles.bodyXS,
+                color = colors.labelSecondary,
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                prefixes.forEach { pref ->
+                    TextButton(
+                        text = "添加映射 $pref",
+                        onClick = { onQuickAddMapping(pref) },
+                        colors = ButtonDefaults.textButtonColorsPrimary(),
+                        minHeight = 32.dp,
+                        insideMargin = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
+                    )
+                }
+            }
+        }
+    }
 }
 
 @Composable
 private fun ProjectsPage(
     status: DaemonStatusSnapshot,
     busy: Boolean,
+    syncProgress: SyncProgressEvent?,
     errorBanner: String?,
     selectionMode: Boolean,
     selectedKeys: Set<String>,
+    searchFocusTick: Int,
+    escapeTick: Int,
     onEnterSelection: (String?) -> Unit,
     onExitSelection: () -> Unit,
     onToggleSelect: (String) -> Unit,
@@ -588,29 +946,98 @@ private fun ProjectsPage(
     onSyncNow: () -> Unit,
     onTogglePause: () -> Unit,
     onToggleAutoSync: (Long, Boolean) -> Unit,
-    onPush: (SyncedProjectView) -> Unit,
-    onPull: (SyncedProjectView, Boolean) -> Unit,
+    onPush: (SyncedProjectView, Boolean) -> Unit,
+    onPull: (SyncedProjectView, Boolean, Boolean) -> Unit,
     onResolveConflict: (SyncedProjectView, String) -> Unit,
+    onRestoreRevision: (String, Long, String, Boolean) -> Unit,
+    onOpenFolder: (String) -> Unit,
+    onQuickAddMapping: (String) -> Unit,
 ) {
     var conflictTarget by remember { mutableStateOf<SyncedProjectView?>(null) }
+    var detailTarget by remember { mutableStateOf<SyncedProjectView?>(null) }
+    var detailInfo by remember { mutableStateOf<ProjectDetailInfo?>(null) }
+    var detailLoading by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var activeFilter by remember { mutableStateOf(ProjectFilter.All) }
+    var activeSort by remember { mutableStateOf(ProjectSort.Priority) }
+    var compactMode by remember { mutableStateOf(false) }
+    val searchFocusRequester = remember { FocusRequester() }
     val colors = COUITheme.colorScheme
 
-    val filteredProjects = remember(status.projects, searchQuery, activeFilter) {
+    LaunchedEffect(searchFocusTick) {
+        if (searchFocusTick > 0) {
+            runCatching { searchFocusRequester.requestFocus() }
+        }
+    }
+
+    LaunchedEffect(escapeTick) {
+        if (escapeTick > 0) {
+            conflictTarget = null
+            detailTarget = null
+        }
+    }
+
+    LaunchedEffect(detailTarget) {
+        val t = detailTarget
+        if (t == null) {
+            detailInfo = null
+            detailLoading = false
+        } else {
+            detailLoading = true
+            detailInfo = null
+            TauriBridge.getProjectDetail(t.account, t.projectId)
+                .onSuccess { detailInfo = it }
+            detailLoading = false
+        }
+    }
+
+    val pendingStatuses = setOf("local_ahead", "remote_ahead", "local_only", "remote_only", "pending_apply")
+    val actionableSyncStatuses = setOf("local_ahead", "remote_ahead", "remote_only")
+    val pendingSyncCount = remember(status.projects) {
+        status.projects.count {
+            it.autoSync && it.status in actionableSyncStatuses && it.lastError.isNullOrBlank()
+        }
+    }
+    val pendingCount = remember(status.projects) {
+        status.projects.count { it.status in pendingStatuses }
+    }
+    val issuesCount = remember(status.projects) {
+        status.projects.count {
+            it.status == "conflict" || it.status == "missing_local_db" || !it.lastError.isNullOrBlank()
+        }
+    }
+    val syncedCount = remember(status.projects) {
+        status.projects.count { it.status == "synced" }
+    }
+
+    val filteredProjects = remember(status.projects, searchQuery, activeFilter, activeSort) {
         val q = searchQuery.trim().lowercase()
-        status.projects.filter { proj ->
+        val matched = status.projects.filter { proj ->
             val matchesFilter = when (activeFilter) {
                 ProjectFilter.All -> true
-                ProjectFilter.Pending -> proj.status in setOf("local_ahead", "remote_ahead", "local_only", "remote_only", "pending_apply")
-                ProjectFilter.Failed -> !proj.lastError.isNullOrBlank() || proj.status == "missing_local_db"
-                ProjectFilter.Conflict -> proj.status == "conflict"
+                ProjectFilter.Pending -> proj.status in pendingStatuses
+                ProjectFilter.Issues -> proj.status == "conflict" || proj.status == "missing_local_db" || !proj.lastError.isNullOrBlank()
                 ProjectFilter.Synced -> proj.status == "synced"
             }
             val matchesSearch = q.isEmpty() ||
                 proj.name.lowercase().contains(q) ||
                 proj.projectId.toString().contains(q)
             matchesFilter && matchesSearch
+        }
+        when (activeSort) {
+            ProjectSort.Priority -> matched.sortedWith(
+                compareBy<SyncedProjectView> { p ->
+                    when {
+                        p.status == "conflict" -> 0
+                        !p.lastError.isNullOrBlank() || p.status == "missing_local_db" -> 1
+                        p.status in setOf("local_ahead", "remote_ahead", "remote_only", "pending_apply") -> 2
+                        p.status == "local_only" -> 3
+                        else -> 4
+                    }
+                }.thenByDescending { it.autoSync }.thenByDescending { it.localUpdatedMs },
+            )
+            ProjectSort.Recent -> matched.sortedByDescending { it.localUpdatedMs }
+            ProjectSort.Photos -> matched.sortedByDescending { it.thumbnailCount }
         }
     }
     val visibleKeys = remember(filteredProjects) {
@@ -624,7 +1051,7 @@ private fun ProjectsPage(
         } else {
             "PixCake Sync"
         },
-        topBarStyle = CouiTopBarStyle.SettingsHome,
+        topBarStyle = CouiTopBarStyle.Small,
         navigationIcon = if (selectionMode) {
             {
                 IconButton(onClick = onExitSelection) {
@@ -640,23 +1067,12 @@ private fun ProjectsPage(
         },
         actions = {
             if (selectionMode) {
-                TextButton(
+                ToolbarTextButton(
                     text = if (allVisibleSelected) "取消全选" else "全选",
                     onClick = { onToggleSelectAll(visibleKeys) },
-                    colors = ButtonDefaults.textButtonColorsBorderless(),
-                    minHeight = 36.dp,
-                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                 )
             } else {
-                TagView(
-                    text = if (status.portableMode) "便携版 · ${status.currentOs}" else "标准版 · ${status.currentOs}",
-                    colors = TagViewDefaults.tagViewColors(
-                        containerColor = colors.container4,
-                        contentColor = colors.labelSecondary,
-                    ),
-                )
                 if (status.projects.isNotEmpty()) {
-                    Spacer(Modifier.width(4.dp))
                     IconButton(onClick = { onEnterSelection(null) }) {
                         Icon(
                             imageVector = COUIIcons.SelectAll,
@@ -665,12 +1081,11 @@ private fun ProjectsPage(
                         )
                     }
                 }
-                Spacer(Modifier.width(2.dp))
                 IconButton(onClick = onTogglePause) {
                     Icon(
                         imageVector = if (status.autoSyncPaused) COUIIcons.Play else COUIIcons.Pause,
                         contentDescription = if (status.autoSyncPaused) "恢复同步" else "暂停同步",
-                        tint = colors.labelPrimary,
+                        tint = if (status.autoSyncPaused) colors.orange else colors.labelPrimary,
                     )
                 }
             }
@@ -680,15 +1095,22 @@ private fun ProjectsPage(
             val blur = panelBlur(MaterialBlurDefaults::dialog)
             OverlayDialog(
                 show = target != null,
-                title = "检测到双端修改冲突",
+                title = "双端修改冲突对比",
                 summary = target?.let {
-                    "项目「${it.name}」(${it.projectId}) 在本机与同步仓（${it.remoteSourceOs ?: "对端"}）均有修改。覆盖前会自动生成可回滚备份，请选择保留哪一端："
+                    "项目「${it.name}」(${it.projectId}) 在本机与同步仓均有修改。覆盖前会自动生成可回滚事务备份。"
                 } ?: "",
                 backgroundModifier = blur?.backgroundModifier ?: Modifier,
                 backgroundColor = blur?.backgroundColor ?: DialogDefaults.backgroundColor(),
                 materialStroke = blur != null,
                 onDismissRequest = { conflictTarget = null },
             ) {
+                if (target != null) {
+                    ConflictDiffPanel(
+                        proj = target,
+                        currentOs = status.currentOs,
+                    )
+                    Spacer(Modifier.height(14.dp))
+                }
                 DialogButtonBar(
                     negative = DialogButtonBarAction("取消", onClick = { conflictTarget = null }),
                     positive = DialogButtonBarAction(
@@ -707,6 +1129,49 @@ private fun ProjectsPage(
                         },
                     ),
                 )
+            }
+
+            val detProj = detailTarget
+            OverlayDialog(
+                show = detProj != null,
+                title = detProj?.name?.ifBlank { "项目 ${detProj.projectId}" } ?: "项目详情",
+                backgroundModifier = blur?.backgroundModifier ?: Modifier,
+                backgroundColor = blur?.backgroundColor ?: DialogDefaults.backgroundColor(),
+                materialStroke = blur != null,
+                onDismissRequest = { detailTarget = null },
+            ) {
+                if (detProj != null) {
+                    ProjectDetailDialogBody(
+                        proj = detProj,
+                        detail = detailInfo,
+                        loading = detailLoading,
+                        currentOs = status.currentOs,
+                        pixcakeRunning = status.pixcakeRunning,
+                        busy = busy,
+                        onOpenFolder = onOpenFolder,
+                        onQuickAddMapping = { pref ->
+                            detailTarget = null
+                            onQuickAddMapping(pref)
+                        },
+                        onPullAllowMissing = {
+                            detailTarget = null
+                            onPull(detProj, false, true)
+                        },
+                        onForcePush = {
+                            detailTarget = null
+                            onPush(detProj, true)
+                        },
+                        onPullLatest = {
+                            detailTarget = null
+                            onPull(detProj, false, false)
+                        },
+                        onRestoreRevision = { revId ->
+                            detailTarget = null
+                            onRestoreRevision(detProj.account, detProj.projectId, revId, false)
+                        },
+                        onClose = { detailTarget = null },
+                    )
+                }
             }
         },
     ) {
@@ -728,15 +1193,27 @@ private fun ProjectsPage(
             }
         }
 
+        if (status.unmappedPrefixes.isNotEmpty()) {
+            item(key = "unmapped_drives_tip") {
+                UnmappedDriveCard(
+                    prefixes = status.unmappedPrefixes,
+                    onQuickAddMapping = onQuickAddMapping,
+                )
+            }
+        }
+
         item(key = "overview_card") {
-            Card(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp)) {
-                Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp)) {
+            Card(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 12.dp)) {
+                Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 16.dp)) {
+                    val activeProg = syncProgress?.takeIf { it.active && it.total > 0 }
                     val (dotColor, statusTitle) = when {
+                        activeProg != null -> colors.primary to "正在同步（${activeProg.current}/${activeProg.total}）${activeProg.projectName.ifBlank { "" }}"
                         status.conflictCount > 0 -> colors.error to "存在 ${status.conflictCount} 个双端冲突待处理"
                         status.failedCount > 0 -> colors.error to "存在 ${status.failedCount} 个同步失败项目"
                         status.pixcakeRunning -> colors.orange to "像素蛋糕运行中 · 写库操作自动排队"
                         status.autoSyncPaused -> colors.labelTertiary to "后台自动同步已暂停"
                         busy -> colors.primary to "正在扫描并同步项目…"
+                        pendingSyncCount > 0 -> colors.primary to "发现 $pendingSyncCount 个自动同步项目待更新"
                         else -> colors.success to "后台守护运行中 · 安全就绪"
                     }
                     Row(
@@ -744,26 +1221,97 @@ private fun ProjectsPage(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            modifier = Modifier.weight(1f).padding(end = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Box(
                                 modifier = Modifier
-                                    .size(8.dp)
+                                    .size(14.dp)
                                     .clip(CircleShape)
-                                    .background(dotColor),
-                            )
+                                    .background(dotColor.copy(alpha = 0.18f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(dotColor),
+                                )
+                            }
                             Spacer(Modifier.width(8.dp))
                             Text(
                                 text = statusTitle,
-                                style = COUITheme.textStyles.bodyM,
-                                fontWeight = FontWeight.Medium,
+                                style = COUITheme.textStyles.bodyL,
+                                fontWeight = FontWeight.SemiBold,
                                 color = colors.labelPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        if (status.lastScanUtc != null) {
+                        if (pendingSyncCount > 0 && !status.pixcakeRunning && !busy) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(colors.primary)
+                                    .clickable(onClick = onSyncNow)
+                                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "一键同步 $pendingSyncCount 项",
+                                    style = COUITheme.textStyles.bodyXS,
+                                    fontWeight = FontWeight.Medium,
+                                    color = colors.labelOnColor,
+                                )
+                            }
+                        } else {
+                            val envLabel = if (status.portableMode) {
+                                "便携 · ${formatOsLabel(status.currentOs)}"
+                            } else {
+                                formatOsLabel(status.currentOs)
+                            }
+                            val timeLabel = status.lastScanUtc?.take(19)?.replace('T', ' ')?.takeLast(8)
+                            val metaText = if (!timeLabel.isNullOrBlank()) "$envLabel · $timeLabel" else envLabel
                             Text(
-                                text = status.lastScanUtc.take(19).replace('T', ' '),
+                                text = metaText,
                                 style = COUITheme.textStyles.bodyXS,
-                                color = colors.labelTertiary,
+                                color = colors.labelSecondary,
+                            )
+                        }
+                    }
+
+                    if (status.mounts.isNotEmpty() || status.pixcakeRunning) {
+                        Spacer(Modifier.height(10.dp))
+                        val neutralPillBg = subtleSurfaceColor(darkAlpha = 0.07f, lightAlpha = 0.048f)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            status.mounts.forEach { m ->
+                                StatusDotPill(
+                                    text = if (m.reachable) m.label else "${m.label} 未挂载",
+                                    dotColor = if (m.reachable) colors.success else colors.orange,
+                                    containerColor = if (m.reachable) {
+                                        neutralPillBg
+                                    } else {
+                                        colors.orange.copy(alpha = 0.14f)
+                                    },
+                                    textColor = if (m.reachable) colors.labelSecondary else colors.orange,
+                                )
+                            }
+                            StatusDotPill(
+                                text = if (status.pixcakeRunning) "像素蛋糕运行中" else "像素蛋糕未运行 · 可写库",
+                                dotColor = if (status.pixcakeRunning) colors.orange else colors.labelSecondary.copy(alpha = 0.6f),
+                                containerColor = if (status.pixcakeRunning) {
+                                    colors.orange.copy(alpha = 0.14f)
+                                } else {
+                                    subtleSurfaceColor(darkAlpha = 0.055f, lightAlpha = 0.04f)
+                                },
+                                textColor = if (status.pixcakeRunning) colors.orange else colors.labelSecondary,
                             )
                         }
                     }
@@ -773,34 +1321,58 @@ private fun ProjectsPage(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(0.5.dp)
-                            .background(colors.divider),
+                            .background(colors.divider.copy(alpha = 0.65f)),
                     )
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(12.dp))
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        StatColumn("本地/仓项目", status.projects.size.toString(), colors.labelPrimary)
-                        StatDivider()
                         StatColumn(
-                            "自动同步",
-                            status.projects.count { it.autoSync }.toString(),
-                            colors.primary,
+                            label = "全部项目",
+                            value = status.projects.size.toString(),
+                            valueColor = if (activeFilter == ProjectFilter.All) colors.primary else colors.labelPrimary,
+                            selected = activeFilter == ProjectFilter.All,
+                            onClick = { activeFilter = ProjectFilter.All },
+                            modifier = Modifier.weight(1f),
                         )
-                        StatDivider()
                         StatColumn(
-                            "待退出应用",
-                            status.pendingQueue.size.toString(),
-                            if (status.pendingQueue.isNotEmpty()) colors.orange else colors.labelSecondary,
+                            label = "待同步",
+                            value = pendingCount.toString(),
+                            valueColor = when {
+                                pendingCount > 0 -> colors.primary
+                                activeFilter == ProjectFilter.Pending -> colors.primary
+                                else -> colors.labelTertiary
+                            },
+                            selected = activeFilter == ProjectFilter.Pending,
+                            onClick = { activeFilter = ProjectFilter.Pending },
+                            modifier = Modifier.weight(1f),
                         )
-                        StatDivider()
-                        val issueTotal = status.conflictCount + status.failedCount
                         StatColumn(
-                            "异常/冲突",
-                            issueTotal.toString(),
-                            if (issueTotal > 0) colors.error else colors.success,
+                            label = "冲突/失败",
+                            value = issuesCount.toString(),
+                            valueColor = when {
+                                issuesCount > 0 -> colors.error
+                                activeFilter == ProjectFilter.Issues -> colors.primary
+                                else -> colors.labelTertiary
+                            },
+                            selected = activeFilter == ProjectFilter.Issues,
+                            onClick = { activeFilter = ProjectFilter.Issues },
+                            modifier = Modifier.weight(1f),
+                        )
+                        StatColumn(
+                            label = "已同步",
+                            value = syncedCount.toString(),
+                            valueColor = when {
+                                syncedCount > 0 -> colors.success
+                                activeFilter == ProjectFilter.Synced -> colors.primary
+                                else -> colors.labelTertiary
+                            },
+                            selected = activeFilter == ProjectFilter.Synced,
+                            onClick = { activeFilter = ProjectFilter.Synced },
+                            modifier = Modifier.weight(1f),
                         )
                     }
                 }
@@ -809,73 +1381,188 @@ private fun ProjectsPage(
 
         if (status.projects.isNotEmpty()) {
             item(key = "search_and_filter") {
-                Column(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 8.dp)) {
-                    TextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        label = "搜索项目名称或 ID…",
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Spacer(Modifier.height(10.dp))
+                var searchFocused by remember { mutableStateOf(false) }
+                val controlShape = CircleShape
+                val subtleBorder = colors.divider.copy(alpha = 0.28f)
+                val sortActive = activeSort != ProjectSort.Priority
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     Row(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            .weight(1f)
+                            .height(40.dp)
+                            .clip(controlShape)
+                            .background(colors.cardBackground)
+                            .border(
+                                width = if (searchFocused) 1.2.dp else 0.5.dp,
+                                color = if (searchFocused) colors.primary.copy(alpha = 0.72f) else subtleBorder,
+                                shape = controlShape,
+                            )
+                            .padding(horizontal = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        ProjectFilter.entries.forEach { filter ->
-                            val count = when (filter) {
-                                ProjectFilter.All -> status.projects.size
-                                ProjectFilter.Pending -> status.projects.count {
-                                    it.status in setOf("local_ahead", "remote_ahead", "local_only", "remote_only", "pending_apply")
-                                }
-                                ProjectFilter.Failed -> status.projects.count {
-                                    !it.lastError.isNullOrBlank() || it.status == "missing_local_db"
-                                }
-                                ProjectFilter.Conflict -> status.projects.count { it.status == "conflict" }
-                                ProjectFilter.Synced -> status.projects.count { it.status == "synced" }
+                        Icon(
+                            imageVector = COUIIcons.Search,
+                            contentDescription = null,
+                            tint = if (searchFocused) colors.primary else colors.labelTertiary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier.weight(1f),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            if (searchQuery.isEmpty()) {
+                                Text(
+                                    text = "搜索项目名称或 ID…",
+                                    style = COUITheme.textStyles.bodyM,
+                                    color = colors.labelTertiary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
-                            val selected = activeFilter == filter
-                            TextButton(
-                                text = "${filter.label} ($count)",
-                                onClick = { activeFilter = filter },
-                                colors = if (selected) {
-                                    ButtonDefaults.textButtonColorsPrimary()
-                                } else {
-                                    ButtonDefaults.textButtonColors()
-                                },
-                                minHeight = 32.dp,
-                                insideMargin = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
+                            BasicTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                singleLine = true,
+                                textStyle = COUITheme.textStyles.bodyM.copy(color = colors.labelPrimary),
+                                cursorBrush = SolidColor(colors.primary),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(searchFocusRequester)
+                                    .onFocusChanged { searchFocused = it.isFocused },
                             )
                         }
+                        if (searchQuery.isNotEmpty()) {
+                            Spacer(Modifier.width(6.dp))
+                            Box(
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .clip(CircleShape)
+                                    .background(subtleSurfaceColor(darkAlpha = 0.12f, lightAlpha = 0.08f))
+                                    .clickable { searchQuery = "" },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = COUIIcons.Close,
+                                    contentDescription = "清除搜索",
+                                    tint = colors.labelSecondary,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .height(40.dp)
+                            .clip(controlShape)
+                            .background(if (sortActive) colors.primary.copy(alpha = 0.14f) else colors.cardBackground)
+                            .border(
+                                width = if (sortActive) 1.dp else 0.5.dp,
+                                color = if (sortActive) colors.primary.copy(alpha = 0.35f) else subtleBorder,
+                                shape = controlShape,
+                            )
+                            .clickable {
+                                val nextIdx = (activeSort.ordinal + 1) % ProjectSort.entries.size
+                                activeSort = ProjectSort.entries[nextIdx]
+                            }
+                            .padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(
+                            imageVector = COUIIcons.Sort,
+                            contentDescription = "切换排序",
+                            tint = if (sortActive) colors.primary else colors.labelSecondary,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            text = activeSort.label,
+                            style = COUITheme.textStyles.bodyS,
+                            fontWeight = FontWeight.Medium,
+                            color = if (sortActive) colors.primary else colors.labelPrimary,
+                            maxLines = 1,
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .height(40.dp)
+                            .clip(controlShape)
+                            .background(if (compactMode) colors.primary.copy(alpha = 0.14f) else colors.cardBackground)
+                            .border(
+                                width = if (compactMode) 1.dp else 0.5.dp,
+                                color = if (compactMode) colors.primary.copy(alpha = 0.35f) else subtleBorder,
+                                shape = controlShape,
+                            )
+                            .clickable { compactMode = !compactMode }
+                            .padding(horizontal = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (compactMode) COUIIcons.ListView else COUIIcons.GridView,
+                            contentDescription = if (compactMode) "切换为舒适视图" else "切换为紧凑视图",
+                            tint = if (compactMode) colors.primary else colors.labelSecondary,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            text = if (compactMode) "紧凑" else "舒适",
+                            style = COUITheme.textStyles.bodyS,
+                            fontWeight = if (compactMode) FontWeight.Medium else FontWeight.Normal,
+                            color = if (compactMode) colors.primary else colors.labelSecondary,
+                            maxLines = 1,
+                        )
                     }
                 }
             }
         }
 
         item(key = "projects_header") {
+            val isFiltered = activeFilter != ProjectFilter.All || searchQuery.isNotBlank()
             Row(
-                modifier = Modifier.fillMaxWidth().padding(end = 16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(modifier = Modifier.weight(1f)) {
-                    val headerText = if (filteredProjects.size == status.projects.size) {
-                        "项目列表（${status.projects.size}）"
+                Text(
+                    text = if (!isFiltered) {
+                        "全部项目 · ${status.projects.size}"
                     } else {
-                        "筛选结果（${filteredProjects.size} / ${status.projects.size}）"
-                    }
-                    PreferenceCategory(title = headerText)
-                }
-                if (filteredProjects.isNotEmpty() && !selectionMode) {
-                    TextButton(
-                        text = "多选",
-                        onClick = { onEnterSelection(null) },
-                        colors = ButtonDefaults.textButtonColorsBorderless(),
-                        minHeight = 32.dp,
-                        insideMargin = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        "${activeFilter.label} · ${filteredProjects.size} / ${status.projects.size}"
+                    },
+                    style = COUITheme.textStyles.bodyS,
+                    fontWeight = FontWeight.Medium,
+                    color = colors.labelSecondary,
+                )
+                if (isFiltered) {
+                    Text(
+                        text = "重置筛选",
+                        style = COUITheme.textStyles.bodyXS,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.primary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable {
+                                searchQuery = ""
+                                activeFilter = ProjectFilter.All
+                            }
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                } else if (status.projects.isNotEmpty()) {
+                    Text(
+                        text = "点击卡片查看详情",
+                        style = COUITheme.textStyles.bodyXS,
+                        color = colors.labelTertiary,
                     )
                 }
             }
@@ -919,18 +1606,382 @@ private fun ProjectsPage(
                     proj = proj,
                     pixcakeRunning = status.pixcakeRunning,
                     busy = busy,
+                    compactMode = compactMode,
                     selectionMode = selectionMode,
                     selected = key in selectedKeys,
                     onToggleSelect = { onToggleSelect(key) },
                     onLongPressSelect = { onEnterSelection(key) },
+                    onOpenDetail = { detailTarget = proj },
                     onToggleAutoSync = { onToggleAutoSync(proj.projectId, it) },
-                    onPush = { onPush(proj) },
-                    onPull = { onPull(proj, false) },
-                    onPullAllowMissing = { onPull(proj, true) },
+                    onPush = { onPush(proj, false) },
+                    onPull = { onPull(proj, false, false) },
+                    onPullAllowMissing = { onPull(proj, false, true) },
                     onOpenConflict = { conflictTarget = proj },
+                    onQuickAddMapping = onQuickAddMapping,
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun ConflictDiffPanel(
+    proj: SyncedProjectView,
+    currentOs: String,
+) {
+    val colors = COUITheme.colorScheme
+    val localOsLabel = if (currentOs == "windows") "Windows" else "macOS"
+    val remoteOsLabel = proj.remoteSourceOs ?: "对端"
+
+    fun diffTag(a: Long, b: Long): String {
+        val d = a - b
+        return when {
+            d > 0 -> " (+$d)"
+            d < 0 -> " ($d)"
+            else -> ""
+        }
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(14.dp))
+                .background(colors.primary.copy(alpha = 0.08f))
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = "本机（$localOsLabel）",
+                style = COUITheme.textStyles.bodyS,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.primary,
+            )
+            Text(
+                text = "照片：${proj.thumbnailCount} 张${diffTag(proj.thumbnailCount, proj.remoteThumbnailCount)}",
+                style = COUITheme.textStyles.bodyXS,
+                color = colors.labelPrimary,
+            )
+            Text(
+                text = "已修：${proj.editedCount} 张${diffTag(proj.editedCount, proj.remoteEditedCount)}",
+                style = COUITheme.textStyles.bodyXS,
+                color = colors.labelPrimary,
+            )
+            Text(
+                text = "标星：${proj.starCount} 张${diffTag(proj.starCount, proj.remoteStarCount)}",
+                style = COUITheme.textStyles.bodyXS,
+                color = colors.labelPrimary,
+            )
+        }
+
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(14.dp))
+                .background(colors.orange.copy(alpha = 0.10f))
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = "同步仓（$remoteOsLabel）",
+                style = COUITheme.textStyles.bodyS,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.orange,
+            )
+            Text(
+                text = "照片：${proj.remoteThumbnailCount} 张${diffTag(proj.remoteThumbnailCount, proj.thumbnailCount)}",
+                style = COUITheme.textStyles.bodyXS,
+                color = colors.labelPrimary,
+            )
+            Text(
+                text = "已修：${proj.remoteEditedCount} 张${diffTag(proj.remoteEditedCount, proj.editedCount)}",
+                style = COUITheme.textStyles.bodyXS,
+                color = colors.labelPrimary,
+            )
+            Text(
+                text = "标星：${proj.remoteStarCount} 张${diffTag(proj.remoteStarCount, proj.starCount)}",
+                style = COUITheme.textStyles.bodyXS,
+                color = colors.labelPrimary,
+            )
+            proj.remoteUpdatedUtc?.let { ts ->
+                Text(
+                    text = ts.take(19).replace('T', ' '),
+                    style = COUITheme.textStyles.bodyXS,
+                    color = colors.labelTertiary,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProjectDetailDialogBody(
+    proj: SyncedProjectView,
+    detail: ProjectDetailInfo?,
+    loading: Boolean,
+    currentOs: String,
+    pixcakeRunning: Boolean,
+    busy: Boolean,
+    onOpenFolder: (String) -> Unit,
+    onQuickAddMapping: (String) -> Unit,
+    onPullAllowMissing: () -> Unit,
+    onForcePush: () -> Unit,
+    onPullLatest: () -> Unit,
+    onRestoreRevision: (String) -> Unit,
+    onClose: () -> Unit,
+) {
+    val colors = COUITheme.colorScheme
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = 380.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            ProjectCoverThumb(
+                coverPath = detail?.coverPath ?: proj.coverPath,
+                name = proj.name,
+                projectId = proj.projectId,
+                size = 46.dp,
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "ID ${proj.projectId} · ${proj.account}",
+                    style = COUITheme.textStyles.bodyXS,
+                    color = colors.labelTertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${proj.thumbnailCount} 张照片 · 已修 ${proj.editedCount} · 标星 ${proj.starCount}",
+                    style = COUITheme.textStyles.bodyS,
+                    color = colors.labelPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val remoteTs = detail?.remoteUpdatedUtc ?: proj.remoteUpdatedUtc
+                if (remoteTs != null) {
+                    Text(
+                        text = "同步仓最新：${remoteTs.take(16).replace('T', ' ')}（${proj.remoteSourceOs ?: "对端"}）",
+                        style = COUITheme.textStyles.bodyXS,
+                        color = colors.labelSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        if (loading) {
+            Text(
+                text = "正在读取项目路径映射与历史快照…",
+                style = COUITheme.textStyles.bodyXS,
+                color = colors.labelTertiary,
+            )
+        } else if (detail != null) {
+            val winPath = detail.windowsRootPath
+            val macPath = detail.macRootPath
+            if (!winPath.isNullOrBlank() || !macPath.isNullOrBlank()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(subtleSurfaceColor(darkAlpha = 0.065f, lightAlpha = 0.045f))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "原图路径映射",
+                            style = COUITheme.textStyles.bodyXS,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.labelPrimary,
+                        )
+                        if (detail.localRootExists && !detail.localRootPath.isNullOrBlank()) {
+                            TextButton(
+                                text = if (currentOs == "windows") "打开目录" else "在访达中显示",
+                                onClick = { onOpenFolder(detail.localRootPath) },
+                                colors = ButtonDefaults.textButtonColorsBorderless(),
+                                minHeight = 26.dp,
+                                insideMargin = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                    Text(
+                        text = "${winPath ?: "未映射"}  ⇄  ${macPath ?: "未映射"}",
+                        style = COUITheme.textStyles.bodyXS,
+                        color = colors.labelSecondary,
+                    )
+                }
+            }
+
+            if (detail.missingOriginalsTotal > 0) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.error.copy(alpha = 0.10f))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "本机缺失原图清单（共 ${detail.missingOriginalsTotal} 项）",
+                        style = COUITheme.textStyles.bodyXS,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.error,
+                    )
+                    Text(
+                        text = detail.missingOriginals.take(12).joinToString(" · ") +
+                            if (detail.missingOriginalsTotal > 12) " 等…" else "",
+                        style = COUITheme.textStyles.bodyXS,
+                        color = colors.labelSecondary,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        detail.unmappedPrefixes.firstOrNull()?.let { pref ->
+                            TextButton(
+                                text = "添加映射 $pref",
+                                onClick = { onQuickAddMapping(pref) },
+                                colors = ButtonDefaults.textButtonColorsPrimary(),
+                                minHeight = 30.dp,
+                                insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            )
+                        }
+                        if (proj.hasRemote) {
+                            TextButton(
+                                text = "忽略缺失导入",
+                                onClick = onPullAllowMissing,
+                                enabled = !busy && !pixcakeRunning,
+                                colors = ButtonDefaults.textButtonColors(),
+                                minHeight = 30.dp,
+                                insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (detail.history.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "同步仓历史快照（${detail.history.size} 个版本）",
+                        style = COUITheme.textStyles.bodyXS,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.labelSecondary,
+                    )
+                    detail.history.take(6).forEach { rev ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(subtleSurfaceColor(darkAlpha = 0.065f, lightAlpha = 0.045f))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 6.dp)) {
+                                Text(
+                                    text = "${rev.revId.take(12)} · ${rev.sourceOs}${if (rev.isCurrentHead) "（最新）" else ""}",
+                                    style = COUITheme.textStyles.bodyXS,
+                                    fontWeight = FontWeight.Medium,
+                                    color = colors.labelPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "${rev.createdUtc.take(16).replace('T', ' ')} · ${rev.sourceDeviceName}",
+                                    style = COUITheme.textStyles.bodyXS,
+                                    color = colors.labelTertiary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (rev.snapshotAvailable && !rev.isCurrentHead) {
+                                TextButton(
+                                    text = "恢复",
+                                    onClick = { onRestoreRevision(rev.revId) },
+                                    enabled = !busy && !pixcakeRunning,
+                                    colors = ButtonDefaults.textButtonColorsBorderless(),
+                                    minHeight = 28.dp,
+                                    insideMargin = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                )
+                            } else if (!rev.snapshotAvailable) {
+                                Text(
+                                    text = "已裁剪",
+                                    style = COUITheme.textStyles.bodyXS,
+                                    color = colors.labelTertiary,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Spacer(Modifier.height(14.dp))
+    DialogButtonBar(
+        negative = DialogButtonBarAction("关闭", onClick = onClose),
+        neutral = if (proj.hasLocal && proj.status != "missing_local_db" && !busy && !pixcakeRunning) {
+            DialogButtonBarAction("强制推送", onClick = onForcePush)
+        } else {
+            null
+        },
+        positive = if (proj.hasRemote && !busy && !pixcakeRunning) {
+            DialogButtonBarAction("拉取最新", recommended = true, onClick = onPullLatest)
+        } else {
+            null
+        },
+    )
+}
+
+@Composable
+private fun subtleSurfaceColor(
+    darkAlpha: Float = 0.065f,
+    lightAlpha: Float = 0.045f,
+): Color {
+    val colors = COUITheme.colorScheme
+    return colors.labelPrimary.copy(alpha = if (colors.isDark) darkAlpha else lightAlpha)
+}
+
+@Composable
+private fun StatusDotPill(
+    text: String,
+    dotColor: Color,
+    containerColor: Color,
+    textColor: Color,
+) {
+    Row(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(containerColor)
+            .padding(horizontal = 10.dp, vertical = 4.5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(dotColor),
+        )
+        Text(
+            text = text,
+            style = COUITheme.textStyles.bodyXS,
+            color = textColor,
+            maxLines = 1,
+        )
     }
 }
 
@@ -940,13 +1991,45 @@ private fun StatDivider() {
         modifier = Modifier
             .width(0.5.dp)
             .height(28.dp)
-            .background(COUITheme.colorScheme.divider),
+            .background(COUITheme.colorScheme.divider.copy(alpha = 0.65f)),
     )
 }
 
 @Composable
-private fun StatColumn(label: String, value: String, valueColor: Color) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+private fun StatColumn(
+    label: String,
+    value: String,
+    valueColor: Color,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = COUITheme.colorScheme
+    val shape = RoundedCornerShape(14.dp)
+    val tileBg = if (selected) {
+        colors.primary.copy(alpha = if (colors.isDark) 0.16f else 0.10f)
+    } else {
+        subtleSurfaceColor(darkAlpha = 0.048f, lightAlpha = 0.036f)
+    }
+    Column(
+        modifier = modifier
+            .clip(shape)
+            .background(tileBg)
+            .then(
+                if (selected) {
+                    Modifier.border(
+                        width = 1.dp,
+                        color = colors.primary.copy(alpha = if (colors.isDark) 0.38f else 0.30f),
+                        shape = shape,
+                    )
+                } else {
+                    Modifier
+                },
+            )
+            .clickable(onClick = onClick)
+            .padding(top = 11.dp, bottom = 9.dp, start = 8.dp, end = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
         Text(
             text = value,
             style = COUITheme.textStyles.headlineXS,
@@ -957,7 +2040,17 @@ private fun StatColumn(label: String, value: String, valueColor: Color) {
         Text(
             text = label,
             style = COUITheme.textStyles.bodyXS,
-            color = COUITheme.colorScheme.labelSecondary,
+            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+            color = if (selected) colors.primary else colors.labelSecondary,
+            maxLines = 1,
+        )
+        Spacer(Modifier.height(5.dp))
+        Box(
+            modifier = Modifier
+                .width(18.dp)
+                .height(2.5.dp)
+                .clip(CircleShape)
+                .background(if (selected) colors.primary else Color.Transparent),
         )
     }
 }
@@ -967,15 +2060,18 @@ private fun ProjectCard(
     proj: SyncedProjectView,
     pixcakeRunning: Boolean,
     busy: Boolean,
+    compactMode: Boolean,
     selectionMode: Boolean,
     selected: Boolean,
     onToggleSelect: () -> Unit,
     onLongPressSelect: () -> Unit,
+    onOpenDetail: () -> Unit,
     onToggleAutoSync: (Boolean) -> Unit,
     onPush: () -> Unit,
     onPull: () -> Unit,
     onPullAllowMissing: () -> Unit,
     onOpenConflict: () -> Unit,
+    onQuickAddMapping: (String) -> Unit,
 ) {
     val colors = COUITheme.colorScheme
     val (badgeText, badgeBg, badgeFg) = when (proj.status) {
@@ -983,11 +2079,20 @@ private fun ProjectCard(
         "local_ahead" -> Triple("本机较新", colors.primary.copy(alpha = 0.14f), colors.primary)
         "remote_ahead" -> Triple("对端较新", colors.orange.copy(alpha = 0.14f), colors.orange)
         "pending_apply" -> Triple("待退出应用", colors.orange.copy(alpha = 0.14f), colors.orange)
-        "local_only" -> Triple("仅本机", colors.container4, colors.labelSecondary)
+        "local_only" -> Triple("仅本机", subtleSurfaceColor(darkAlpha = 0.10f, lightAlpha = 0.065f), colors.labelSecondary)
         "remote_only" -> Triple("同步仓新项目", colors.primary.copy(alpha = 0.14f), colors.primary)
         "conflict" -> Triple("双端冲突", colors.error.copy(alpha = 0.14f), colors.error)
         else -> Triple("库缺失", colors.error.copy(alpha = 0.14f), colors.error)
     }
+
+    val isActionable = proj.status in setOf(
+        "conflict",
+        "local_ahead",
+        "remote_ahead",
+        "remote_only",
+        "pending_apply",
+        "missing_local_db",
+    ) || !proj.lastError.isNullOrBlank()
 
     val cardBg = if (selectionMode && selected) {
         lerp(colors.cardBackground, colors.primary, 0.08f)
@@ -996,12 +2101,27 @@ private fun ProjectCard(
     }
 
     Card(
-        modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 12.dp),
+        modifier = Modifier
+            .padding(horizontal = 16.dp)
+            .padding(bottom = if (compactMode) 6.dp else 10.dp),
         colors = CardDefaults.defaultColors(color = cardBg),
-        onClick = if (selectionMode) onToggleSelect else null,
+        onClick = {
+            when {
+                selectionMode -> onToggleSelect()
+                proj.status == "conflict" -> onOpenConflict()
+                else -> onOpenDetail()
+            }
+        },
         onLongPress = if (!selectionMode) onLongPressSelect else onToggleSelect,
     ) {
-        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(
+                    horizontal = if (compactMode) 14.dp else 16.dp,
+                    vertical = if (compactMode) 7.dp else 13.dp,
+                ),
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1013,19 +2133,28 @@ private fun ProjectCard(
                             state = if (selected) ToggleableState.On else ToggleableState.Off,
                             onClick = null,
                         )
-                        Spacer(Modifier.width(12.dp))
+                        Spacer(Modifier.width(10.dp))
                     }
                 }
 
-                Column(modifier = Modifier.weight(1f).padding(end = if (selectionMode) 0.dp else 12.dp)) {
+                ProjectCoverThumb(
+                    coverPath = proj.coverPath,
+                    name = proj.name,
+                    projectId = proj.projectId,
+                    size = if (compactMode) 34.dp else 46.dp,
+                )
+                Spacer(Modifier.width(if (compactMode) 10.dp else 12.dp))
+
+                Column(modifier = Modifier.weight(1f).padding(end = if (selectionMode) 0.dp else 10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = proj.name.ifBlank { "项目 ${proj.projectId}" },
-                            style = COUITheme.textStyles.bodyL,
+                            style = if (compactMode) COUITheme.textStyles.bodyM else COUITheme.textStyles.bodyL,
                             fontWeight = FontWeight.Medium,
                             color = colors.labelPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
                         Spacer(Modifier.width(8.dp))
                         TagView(
@@ -1038,7 +2167,7 @@ private fun ProjectCard(
                         if (!proj.lastError.isNullOrBlank()) {
                             Spacer(Modifier.width(6.dp))
                             TagView(
-                                text = "同步失败",
+                                text = "失败",
                                 colors = TagViewDefaults.tagViewColors(
                                     containerColor = colors.error.copy(alpha = 0.14f),
                                     contentColor = colors.error,
@@ -1056,11 +2185,13 @@ private fun ProjectCard(
                             )
                         }
                     }
-                    Spacer(Modifier.height(4.dp))
+                    Spacer(Modifier.height(if (compactMode) 2.dp else 3.dp))
                     Text(
-                        text = "ID ${proj.projectId} · ${proj.thumbnailCount} 张照片 · 已修 ${proj.editedCount} · 标星 ${proj.starCount}",
-                        style = COUITheme.textStyles.bodyS,
+                        text = "${proj.thumbnailCount} 张 · 已修 ${proj.editedCount} · 标星 ${proj.starCount} · ID ${proj.projectId}",
+                        style = COUITheme.textStyles.bodyXS,
                         color = colors.labelSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
 
@@ -1086,19 +2217,23 @@ private fun ProjectCard(
                     text = "失败原因：${proj.lastError}",
                     style = COUITheme.textStyles.bodyXS,
                     color = colors.error,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
-            } else if (proj.statusDetail.isNotBlank()) {
-                Spacer(Modifier.height(6.dp))
+            } else if (!compactMode && isActionable && proj.statusDetail.isNotBlank()) {
+                Spacer(Modifier.height(5.dp))
                 Text(
                     text = proj.statusDetail,
                     style = COUITheme.textStyles.bodyXS,
                     color = colors.labelTertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
 
-            val showActions = !selectionMode && (proj.status == "conflict" || proj.hasLocal || proj.hasRemote)
+            val showActions = !selectionMode && isActionable
             if (showActions) {
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End,
@@ -1106,43 +2241,60 @@ private fun ProjectCard(
                 ) {
                     if (proj.status == "conflict") {
                         TextButton(
-                            text = "处理冲突",
+                            text = "对比并解决",
                             onClick = onOpenConflict,
                             enabled = !busy,
                             colors = ButtonDefaults.textButtonColorsPrimary(),
-                            minHeight = 34.dp,
-                            insideMargin = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                            minHeight = 32.dp,
+                            insideMargin = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
                         )
                     } else {
+                        val firstUnmapped = proj.unmappedPrefixes.firstOrNull()
+                        if (firstUnmapped != null) {
+                            TextButton(
+                                text = "添加映射 $firstUnmapped",
+                                onClick = { onQuickAddMapping(firstUnmapped) },
+                                enabled = !busy,
+                                colors = ButtonDefaults.textButtonColorsPrimary(),
+                                minHeight = 32.dp,
+                                insideMargin = PaddingValues(horizontal = 12.dp, vertical = 5.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
                         val isMissingFileErr = !proj.lastError.isNullOrBlank() &&
                             (proj.lastError.contains("未在本机找到") || proj.lastError.contains("缺失"))
                         if (proj.hasRemote && isMissingFileErr) {
+                            TextButton(
+                                text = "缺失清单",
+                                onClick = onOpenDetail,
+                                enabled = !busy,
+                                colors = ButtonDefaults.textButtonColors(),
+                                minHeight = 32.dp,
+                                insideMargin = PaddingValues(horizontal = 12.dp, vertical = 5.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
                             TextButton(
                                 text = "忽略缺失导入",
                                 onClick = onPullAllowMissing,
                                 enabled = !busy && !pixcakeRunning,
                                 colors = ButtonDefaults.textButtonColors(),
-                                minHeight = 34.dp,
-                                insideMargin = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                minHeight = 32.dp,
+                                insideMargin = PaddingValues(horizontal = 12.dp, vertical = 5.dp),
                             )
                             Spacer(Modifier.width(8.dp))
                         }
-                        if (proj.hasLocal && proj.status != "missing_local_db") {
+                        if (proj.hasLocal && proj.status == "local_ahead") {
                             TextButton(
-                                text = if (proj.status == "local_ahead") "推送更新" else "推送到同步仓",
+                                text = "推送更新",
                                 onClick = onPush,
                                 enabled = !busy && !pixcakeRunning,
-                                colors = if (proj.status == "local_ahead") {
-                                    ButtonDefaults.textButtonColorsPrimary()
-                                } else {
-                                    ButtonDefaults.textButtonColors()
-                                },
-                                minHeight = 34.dp,
-                                insideMargin = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                                colors = ButtonDefaults.textButtonColorsPrimary(),
+                                minHeight = 32.dp,
+                                insideMargin = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
                             )
                         }
-                        if (proj.hasRemote) {
-                            Spacer(Modifier.width(8.dp))
+                        if (proj.hasRemote && (proj.status == "remote_ahead" || proj.status == "remote_only" || !proj.lastError.isNullOrBlank())) {
+                            if (proj.hasLocal && proj.status == "local_ahead") Spacer(Modifier.width(8.dp))
                             TextButton(
                                 text = if (proj.hasLocal) "拉取更新" else "导入本机",
                                 onClick = onPull,
@@ -1152,8 +2304,8 @@ private fun ProjectCard(
                                 } else {
                                     ButtonDefaults.textButtonColors()
                                 },
-                                minHeight = 34.dp,
-                                insideMargin = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                                minHeight = 32.dp,
+                                insideMargin = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
                             )
                         }
                     }
@@ -1274,17 +2426,26 @@ private fun ActivityPage(
                 Box(modifier = Modifier.weight(1f)) {
                     PreferenceCategory(title = "近期同步日志（已自动落盘 pixcake-sync.log）")
                 }
-                TextButton(
-                    text = if (errorsOnly) "显示全部" else "仅看错误",
-                    onClick = { errorsOnly = !errorsOnly },
-                    colors = if (errorsOnly) {
-                        ButtonDefaults.textButtonColorsPrimary()
-                    } else {
-                        ButtonDefaults.textButtonColorsBorderless()
-                    },
-                    minHeight = 30.dp,
-                    insideMargin = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                )
+                val filterShape = CircleShape
+                Box(
+                    modifier = Modifier
+                        .clip(filterShape)
+                        .background(if (errorsOnly) colors.primary else colors.cardBackground)
+                        .border(
+                            width = if (errorsOnly) 0.75.dp else 0.5.dp,
+                            color = if (errorsOnly) colors.primary else colors.divider.copy(alpha = 0.28f),
+                            shape = filterShape,
+                        )
+                        .clickable { errorsOnly = !errorsOnly }
+                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                ) {
+                    Text(
+                        text = if (errorsOnly) "显示全部" else "仅看错误",
+                        style = COUITheme.textStyles.bodyXS,
+                        fontWeight = FontWeight.Medium,
+                        color = if (errorsOnly) colors.labelOnColor else colors.labelSecondary,
+                    )
+                }
             }
             Card(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp)) {
                 if (visibleLogs.isEmpty()) {
@@ -1323,6 +2484,7 @@ private fun ActivityPage(
 @Composable
 private fun BackupsPage(
     backups: List<BackupSummary>,
+    storageStats: StorageStats,
     pixcakeRunning: Boolean,
     onRollback: (BackupSummary) -> Unit,
     onPruneBackups: () -> Unit,
@@ -1336,12 +2498,9 @@ private fun BackupsPage(
         topBarStyle = CouiTopBarStyle.SettingsHome,
         actions = {
             if (backups.isNotEmpty()) {
-                TextButton(
+                ToolbarTextButton(
                     text = "清理旧备份",
                     onClick = { showPruneConfirm = true },
-                    colors = ButtonDefaults.textButtonColorsBorderless(),
-                    minHeight = 36.dp,
-                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                 )
             }
         },
@@ -1398,6 +2557,46 @@ private fun BackupsPage(
             }
         },
     ) {
+        item(key = "storage_overview") {
+            Card(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 14.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = formatBytes(storageStats.hubBytes),
+                            style = COUITheme.textStyles.headlineXS,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.primary,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "Sync Hub 占用",
+                            style = COUITheme.textStyles.bodyXS,
+                            color = colors.labelSecondary,
+                        )
+                    }
+                    StatDivider()
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = formatBytes(storageStats.backupBytes),
+                            style = COUITheme.textStyles.headlineXS,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.labelPrimary,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "回滚备份（${storageStats.backupCount} 份）",
+                            style = COUITheme.textStyles.bodyXS,
+                            color = colors.labelSecondary,
+                        )
+                    }
+                }
+            }
+        }
+
         if (backups.isEmpty()) {
             item(key = "empty_backups") {
                 Card(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp)) {
@@ -1462,6 +2661,9 @@ private fun SettingsPage(
     localCfg: LocalConfig,
     hubCfg: HubConfig,
     mappingChecks: Map<String, MappingCheckResult>,
+    pendingQuickMapPrefix: String?,
+    onConsumeQuickMapPrefix: () -> Unit,
+    onPickFolder: (title: String, defaultPath: String?, onPicked: (String) -> Unit) -> Unit,
     onSave: (LocalConfig, HubConfig) -> Unit,
     onAutoDetectMappings: () -> Unit,
 ) {
@@ -1472,7 +2674,31 @@ private fun SettingsPage(
     var newMapWin by remember { mutableStateOf("") }
     var newMapMac by remember { mutableStateOf("") }
 
+    fun openQuickMapDialog(pref: String) {
+        val trimmed = pref.trim()
+        val isWin = trimmed.length >= 2 && trimmed[1] == ':'
+        if (isWin) {
+            val drive = trimmed.trimEnd('/', '\\')
+            newMapLabel = "磁盘 $drive"
+            newMapWin = trimmed
+            newMapMac = ""
+        } else {
+            val volName = trimmed.trimEnd('/').substringAfterLast('/').ifBlank { "共享卷" }
+            newMapLabel = volName
+            newMapWin = ""
+            newMapMac = trimmed
+        }
+        showAddMapping = true
+    }
+
+    LaunchedEffect(pendingQuickMapPrefix) {
+        val pref = pendingQuickMapPrefix ?: return@LaunchedEffect
+        openQuickMapDialog(pref)
+        onConsumeQuickMapPrefix()
+    }
+
     val colors = COUITheme.colorScheme
+    val isWindowsHost = status.currentOs == "windows"
     val syncPolicyItems = listOf("退出像素蛋糕 + 定时轮询", "仅像素蛋糕退出时", "仅手动同步")
     val syncPolicyValues = listOf("poll_and_exit", "auto_on_exit", "manual_only")
     val selectedPolicyIdx = syncPolicyValues.indexOf(localCfg.syncPolicy).coerceAtLeast(0)
@@ -1503,11 +2729,32 @@ private fun SettingsPage(
                 materialStroke = blur != null,
                 onDismissRequest = { editingPathKind = null },
             ) {
-                TextField(
-                    value = editingPathText,
-                    onValueChange = { editingPathText = it },
+                Row(
                     modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
-                )
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextField(
+                        value = editingPathText,
+                        onValueChange = { editingPathText = it },
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    IconButton(
+                        onClick = {
+                            val title = when (editingPathKind) {
+                                "hub" -> "选择 Sync Hub 同步仓目录"
+                                "data" -> "选择像素蛋糕数据目录"
+                                "workspace" -> "选择像素蛋糕自定义工作区"
+                                else -> "选择文件夹"
+                            }
+                            onPickFolder(title, editingPathText.ifBlank { null }) { picked ->
+                                editingPathText = picked
+                            }
+                        },
+                    ) {
+                        Icon(COUIIcons.Folder, contentDescription = "选择文件夹", tint = colors.primary)
+                    }
+                }
                 DialogButtonBar(
                     negative = DialogButtonBarAction("取消", onClick = { editingPathKind = null }),
                     positive = DialogButtonBarAction(
@@ -1544,18 +2791,55 @@ private fun SettingsPage(
                         label = "名称（如：原图盘 3T）",
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    TextField(
-                        value = newMapWin,
-                        onValueChange = { newMapWin = it },
-                        label = "Windows 路径前缀（如 V:/）",
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                    )
-                    TextField(
-                        value = newMapMac,
-                        onValueChange = { newMapMac = it },
-                        label = "macOS 路径前缀（如 /Volumes/3T-1）",
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextField(
+                            value = newMapWin,
+                            onValueChange = { newMapWin = it },
+                            label = "Windows 路径前缀（如 V:/）",
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (isWindowsHost) {
+                            Spacer(Modifier.width(8.dp))
+                            IconButton(
+                                onClick = {
+                                    onPickFolder("选择 Windows 盘符或目录", newMapWin.ifBlank { null }) { picked ->
+                                        newMapWin = picked.replace('\\', '/')
+                                    }
+                                },
+                            ) {
+                                Icon(COUIIcons.Folder, contentDescription = "选择文件夹", tint = colors.primary)
+                            }
+                        }
+                    }
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                    )
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextField(
+                            value = newMapMac,
+                            onValueChange = { newMapMac = it },
+                            label = "macOS 路径前缀（如 /Volumes/3T-1）",
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (!isWindowsHost) {
+                            Spacer(Modifier.width(8.dp))
+                            IconButton(
+                                onClick = {
+                                    onPickFolder(
+                                        "选择 macOS 挂载卷或目录",
+                                        newMapMac.ifBlank { "/Volumes" },
+                                    ) { picked ->
+                                        newMapMac = picked
+                                    }
+                                },
+                            ) {
+                                Icon(COUIIcons.Folder, contentDescription = "选择文件夹", tint = colors.primary)
+                            }
+                        }
+                    }
                 }
                 DialogButtonBar(
                     negative = DialogButtonBarAction("取消", onClick = { showAddMapping = false }),
@@ -1582,6 +2866,15 @@ private fun SettingsPage(
             }
         },
     ) {
+        if (status.unmappedPrefixes.isNotEmpty()) {
+            item(key = "settings_unmapped_drives") {
+                UnmappedDriveCard(
+                    prefixes = status.unmappedPrefixes,
+                    onQuickAddMapping = { pref -> openQuickMapDialog(pref) },
+                )
+            }
+        }
+
         item(key = "dirs_cat") {
             PreferenceCategory(title = "核心目录")
             Card(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp)) {
@@ -1593,6 +2886,22 @@ private fun SettingsPage(
                             startAction = {
                                 Icon(COUIIcons.Folder, null, Modifier.size(24.dp), tint = colors.primary)
                             },
+                            endActions = {
+                                TextButton(
+                                    text = "选择文件夹",
+                                    onClick = {
+                                        onPickFolder(
+                                            "选择 Sync Hub 同步仓目录",
+                                            localCfg.syncHubDir.ifBlank { null },
+                                        ) { picked ->
+                                            onSave(localCfg.copy(syncHubDir = picked), hubCfg)
+                                        }
+                                    },
+                                    colors = ButtonDefaults.textButtonColors(),
+                                    minHeight = 32.dp,
+                                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                )
+                            },
                             onClick = {
                                 editingPathText = localCfg.syncHubDir
                                 editingPathKind = "hub"
@@ -1603,6 +2912,22 @@ private fun SettingsPage(
                         BasicComponent(
                             title = "像素蛋糕数据目录（PixCake-qt_pro）",
                             summary = localCfg.pixcakeDataDir,
+                            endActions = {
+                                TextButton(
+                                    text = "选择文件夹",
+                                    onClick = {
+                                        onPickFolder(
+                                            "选择像素蛋糕数据目录",
+                                            localCfg.pixcakeDataDir.ifBlank { null },
+                                        ) { picked ->
+                                            onSave(localCfg.copy(pixcakeDataDir = picked), hubCfg)
+                                        }
+                                    },
+                                    colors = ButtonDefaults.textButtonColors(),
+                                    minHeight = 32.dp,
+                                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                )
+                            },
                             onClick = {
                                 editingPathText = localCfg.pixcakeDataDir
                                 editingPathKind = "data"
@@ -1613,6 +2938,22 @@ private fun SettingsPage(
                         BasicComponent(
                             title = "像素蛋糕自定义工作区（可选）",
                             summary = localCfg.pixcakeWorkspaceDir ?: "自动探测（默认同数据目录）",
+                            endActions = {
+                                TextButton(
+                                    text = "选择文件夹",
+                                    onClick = {
+                                        onPickFolder(
+                                            "选择像素蛋糕自定义工作区",
+                                            localCfg.pixcakeWorkspaceDir ?: localCfg.pixcakeDataDir.ifBlank { null },
+                                        ) { picked ->
+                                            onSave(localCfg.copy(pixcakeWorkspaceDir = picked), hubCfg)
+                                        }
+                                    },
+                                    colors = ButtonDefaults.textButtonColors(),
+                                    minHeight = 32.dp,
+                                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                )
+                            },
                             onClick = {
                                 editingPathText = localCfg.pixcakeWorkspaceDir.orEmpty()
                                 editingPathKind = "workspace"
@@ -1763,6 +3104,12 @@ private fun SettingsPage(
                             onCheckedChange = { checked ->
                                 onSave(localCfg.copy(notificationsEnabled = checked), hubCfg)
                             },
+                        )
+                    }
+                    item {
+                        BasicComponent(
+                            title = "同步仓与回滚空间占用",
+                            summary = "Sync Hub：${formatBytes(status.storageStats.hubBytes)} · 本地备份：${formatBytes(status.storageStats.backupBytes)}（${status.storageStats.backupCount} 份）",
                         )
                     }
                     item {

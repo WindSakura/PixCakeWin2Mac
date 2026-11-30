@@ -1,12 +1,12 @@
-use base64::Engine;
 use pixcake_core::config::{
     current_os_name, load_hub_config, load_local_config, save_hub_config, save_local_config,
     HubConfig, LocalConfig, PathMappingRule,
 };
-use pixcake_core::daemon::{DaemonStatusSnapshot, SyncEngineService};
+use pixcake_core::daemon::{DaemonStatusSnapshot, SyncEngineService, SyncProgressEvent};
 use pixcake_core::hub::{
-    pull_project_from_hub, push_project_to_hub, resolve_conflict as core_resolve_conflict,
-    ConflictResolution,
+    inspect_project_detail, pull_project_from_hub, push_project_to_hub,
+    resolve_conflict as core_resolve_conflict, restore_project_revision as core_restore_revision,
+    ConflictResolution, ProjectDetailInfo,
 };
 use pixcake_core::paths::{normalize_mac_path, normalize_windows_path};
 use pixcake_core::snapshot::rollback_import;
@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tauri::State;
+use tauri::{AppHandle, State};
+use tauri_plugin_dialog::DialogExt;
 
 pub struct AppState {
     pub service: Arc<SyncEngineService>,
@@ -40,6 +41,28 @@ pub struct MappingCheckResult {
 pub struct ProjectRef {
     pub account: String,
     pub project_id: i64,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+struct ProgressGuard<'a> {
+    svc: &'a SyncEngineService,
+    operation: &'static str,
+    total: usize,
+}
+
+impl Drop for ProgressGuard<'_> {
+    fn drop(&mut self) {
+        self.svc.emit_progress(SyncProgressEvent {
+            active: false,
+            operation: self.operation.into(),
+            current: self.total,
+            total: self.total,
+            project_id: None,
+            project_name: String::new(),
+            phase: "done".into(),
+        });
+    }
 }
 
 #[tauri::command]
@@ -220,11 +243,31 @@ pub async fn batch_push_projects(
         svc.with_sync_lock(|| {
             pixcake_core::process::ensure_pixcake_closed().map_err(|e| e.to_string())?;
             let (local, hub) = svc.load_configs().map_err(|e| e.to_string())?;
+            let total = items.len();
+            let _progress_guard = ProgressGuard {
+                svc: &svc,
+                operation: "batch_push",
+                total,
+            };
             let mut ok_count = 0usize;
             let mut err_count = 0usize;
             let mut first_err: Option<String> = None;
 
-            for item in items {
+            for (idx, item) in items.into_iter().enumerate() {
+                let display_name = item
+                    .name
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("项目 {}", item.project_id));
+                svc.emit_progress(SyncProgressEvent {
+                    active: true,
+                    operation: "batch_push".into(),
+                    current: idx + 1,
+                    total,
+                    project_id: Some(item.project_id),
+                    project_name: display_name,
+                    phase: "pushing".into(),
+                });
                 match push_project_to_hub(
                     &svc.paths,
                     &local,
@@ -294,12 +337,32 @@ pub async fn batch_pull_projects(
         svc.with_sync_lock(|| {
             pixcake_core::process::ensure_pixcake_closed().map_err(|e| e.to_string())?;
             let (local, hub) = svc.load_configs().map_err(|e| e.to_string())?;
+            let total = items.len();
+            let _progress_guard = ProgressGuard {
+                svc: &svc,
+                operation: "batch_pull",
+                total,
+            };
             let mut applied_count = 0usize;
             let mut unchanged_count = 0usize;
             let mut err_count = 0usize;
             let mut first_err: Option<String> = None;
 
-            for item in items {
+            for (idx, item) in items.into_iter().enumerate() {
+                let display_name = item
+                    .name
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("项目 {}", item.project_id));
+                svc.emit_progress(SyncProgressEvent {
+                    active: true,
+                    operation: "batch_pull".into(),
+                    current: idx + 1,
+                    total,
+                    project_id: Some(item.project_id),
+                    project_name: display_name,
+                    phase: "pulling".into(),
+                });
                 match pull_project_from_hub(
                     &svc.paths,
                     &local,
@@ -636,10 +699,167 @@ pub fn auto_detect_mappings(state: State<'_, AppState>) -> Result<FullConfigPayl
     Ok(FullConfigPayload { local, hub })
 }
 
-/// Loads a local OS CJK font (TTF/TTC) as Base64 so the Compose WasmJs COUI frontend
-/// renders crisp Chinese glyphs completely offline with zero network dependency.
 #[tauri::command]
-pub fn load_system_cjk_font() -> Result<String, String> {
+pub async fn pick_folder(
+    app: AppHandle,
+    title: Option<String>,
+    default_path: Option<String>,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut builder = app.dialog().file();
+        if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+            builder = builder.set_title(t);
+        }
+        if let Some(dir) = default_path.filter(|s| !s.trim().is_empty()) {
+            let p = PathBuf::from(&dir);
+            if p.is_dir() {
+                builder = builder.set_directory(p);
+            } else if let Some(parent) = p.parent().filter(|pp| pp.is_dir()) {
+                builder = builder.set_directory(parent);
+            }
+        }
+        let picked = builder.blocking_pick_folder();
+        match picked {
+            Some(fp) => {
+                let path = fp.into_path().map_err(|e| e.to_string())?;
+                Ok(Some(path.to_string_lossy().into_owned()))
+            }
+            None => Ok(None),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Inspect detailed dual-OS metadata, original root paths, missing file names, and history snapshots.
+#[tauri::command]
+pub async fn get_project_detail(
+    state: State<'_, AppState>,
+    account: String,
+    project_id: i64,
+) -> Result<ProjectDetailInfo, String> {
+    let svc = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (local, hub) = svc.load_configs().map_err(|e| e.to_string())?;
+        inspect_project_detail(&local, &hub, &account, project_id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Restore a specific historical Sync Hub revision into local PixCake with transactional backup.
+#[tauri::command]
+pub async fn restore_project_revision(
+    state: State<'_, AppState>,
+    account: String,
+    project_id: i64,
+    rev_id: String,
+    allow_missing: Option<bool>,
+) -> Result<String, String> {
+    let allow_missing = allow_missing.unwrap_or(false);
+    let svc = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        svc.with_sync_lock(|| {
+            let (local, hub) = svc.load_configs().map_err(|e| e.to_string())?;
+            let outcome = core_restore_revision(
+                &svc.paths,
+                &local,
+                &hub,
+                &account,
+                project_id,
+                &rev_id,
+                allow_missing,
+                false,
+            )
+            .map_err(|e| e.to_string())?;
+            svc.clear_failure(&account, project_id);
+            svc.invalidate_backup_cache();
+            let msg = format!(
+                "已将「{}」({}) 恢复至快照版本 {}",
+                outcome.report.project_name, project_id, rev_id
+            );
+            svc.log("success", &msg);
+            Ok(msg)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Load a project's album cover thumbnail as raw binary bytes (only within PixCake data/workspace/hub roots).
+#[tauri::command]
+pub fn load_project_cover(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<tauri::ipc::Response, String> {
+    let raw = Path::new(&path);
+    if !raw.is_file() {
+        return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
+    }
+    let ext_ok = raw
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "webp"))
+        .unwrap_or(false);
+    if !ext_ok {
+        return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
+    }
+    let (local, _) = state.service.load_configs().map_err(|e| e.to_string())?;
+    let canon = fs::canonicalize(raw).map_err(|e| e.to_string())?;
+    let mut allowed_roots = vec![
+        PathBuf::from(&local.pixcake_data_dir),
+        PathBuf::from(&local.sync_hub_dir),
+    ];
+    if let Some(ws) = local.pixcake_workspace_dir.as_deref().filter(|s| !s.trim().is_empty()) {
+        allowed_roots.push(PathBuf::from(ws));
+    }
+    let allowed = allowed_roots
+        .into_iter()
+        .filter_map(|r| fs::canonicalize(r).ok())
+        .any(|root| canon.starts_with(&root));
+    if !allowed {
+        return Err("封面路径超出允许的目录范围".into());
+    }
+    let meta = fs::metadata(&canon).map_err(|e| e.to_string())?;
+    if meta.len() > 6 * 1024 * 1024 {
+        return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
+    }
+    let bytes = fs::read(&canon).map_err(|e| e.to_string())?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Open a local folder (or file's parent folder) in Finder (macOS) / Explorer (Windows).
+#[tauri::command]
+pub fn open_path_in_finder(path: String) -> Result<(), String> {
+    let p = Path::new(&path);
+    let target = if p.is_dir() {
+        p
+    } else if let Some(parent) = p.parent().filter(|pp| pp.is_dir()) {
+        parent
+    } else {
+        return Err(format!("路径在本机不存在：{path}"));
+    };
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(target)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Loads a local OS CJK font (TTF/TTC) as raw binary bytes (zero Base64 overhead)
+/// so the Compose WasmJs COUI frontend renders crisp Chinese glyphs offline if bundled font fails.
+#[tauri::command]
+pub fn load_system_cjk_font() -> Result<tauri::ipc::Response, String> {
     let candidates: &[&str] = if cfg!(target_os = "macos") {
         &[
             "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
@@ -660,9 +880,9 @@ pub fn load_system_cjk_font() -> Result<String, String> {
         let p = Path::new(path);
         if p.is_file() {
             if let Ok(bytes) = fs::read(p) {
-                return Ok(base64::engine::general_purpose::STANDARD.encode(bytes));
+                return Ok(tauri::ipc::Response::new(bytes));
             }
         }
     }
-    Ok(String::new())
+    Ok(tauri::ipc::Response::new(Vec::<u8>::new()))
 }

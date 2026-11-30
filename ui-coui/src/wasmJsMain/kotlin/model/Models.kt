@@ -66,6 +66,68 @@ data class SyncedProjectView(
     val appVersion: String? = null,
     val statusDetail: String = "",
     val lastError: String? = null,
+    val unmappedPrefixes: List<String> = emptyList(),
+    val remoteThumbnailCount: Long = 0,
+    val remoteEditedCount: Long = 0,
+    val remoteStarCount: Long = 0,
+    val coverPath: String? = null,
+)
+
+@Serializable
+data class HistoryRevView(
+    val revId: String,
+    val parentRev: String? = null,
+    val sourceDeviceName: String = "",
+    val sourceOs: String = "",
+    val createdUtc: String = "",
+    val snapshotDirName: String = "",
+    val isCurrentHead: Boolean = false,
+    val snapshotAvailable: Boolean = true,
+)
+
+@Serializable
+data class ProjectDetailInfo(
+    val projectId: Long,
+    val account: String,
+    val name: String,
+    val coverPath: String? = null,
+    val hasLocal: Boolean = false,
+    val hasRemote: Boolean = false,
+    val localThumbnailCount: Long = 0,
+    val localEditedCount: Long = 0,
+    val localStarCount: Long = 0,
+    val localUpdatedMs: Long = 0,
+    val remoteThumbnailCount: Long = 0,
+    val remoteEditedCount: Long = 0,
+    val remoteStarCount: Long = 0,
+    val remoteUpdatedUtc: String? = null,
+    val remoteSourceOs: String? = null,
+    val remoteSourceDevice: String? = null,
+    val remoteRevId: String? = null,
+    val windowsRootPath: String? = null,
+    val macRootPath: String? = null,
+    val localRootPath: String? = null,
+    val localRootExists: Boolean = false,
+    val missingOriginals: List<String> = emptyList(),
+    val missingOriginalsTotal: Int = 0,
+    val unmappedPrefixes: List<String> = emptyList(),
+    val history: List<HistoryRevView> = emptyList(),
+)
+
+@Serializable
+data class MountStatus(
+    val id: String,
+    val label: String,
+    val windowsPrefix: String,
+    val macPrefix: String,
+    val reachable: Boolean = false,
+)
+
+@Serializable
+data class StorageStats(
+    val hubBytes: Long = 0,
+    val backupBytes: Long = 0,
+    val backupCount: Int = 0,
 )
 
 @Serializable
@@ -118,10 +180,24 @@ data class DaemonStatusSnapshot(
     val lastScanUtc: String? = null,
     val conflictCount: Int = 0,
     val failedCount: Int = 0,
+    val unmappedPrefixes: List<String> = emptyList(),
+    val mounts: List<MountStatus> = emptyList(),
+    val storageStats: StorageStats = StorageStats(),
     val pendingQueue: List<PendingApplyItem> = emptyList(),
     val projects: List<SyncedProjectView> = emptyList(),
     val recentLogs: List<LogEntry> = emptyList(),
     val backups: List<BackupSummary> = emptyList(),
+)
+
+@Serializable
+data class SyncProgressEvent(
+    val active: Boolean = false,
+    val operation: String = "",
+    val current: Int = 0,
+    val total: Int = 0,
+    val projectId: Long? = null,
+    val projectName: String = "",
+    val phase: String = "",
 )
 
 @Serializable
