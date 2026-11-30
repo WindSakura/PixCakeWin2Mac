@@ -95,6 +95,8 @@ pub struct SyncedProjectView {
     pub local_rev_id: Option<String>,
     pub app_version: Option<String>,
     pub status_detail: String,
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -218,6 +220,7 @@ pub fn scan_projects(
                         local_rev_id: marker.map(|m| m.last_synced_rev.clone()),
                         app_version: l.app_version.clone().or_else(|| r.app_version.clone()),
                         status_detail: "本机项目数据库缺失".into(),
+                        last_error: None,
                     });
                     continue;
                 }
@@ -275,6 +278,7 @@ pub fn scan_projects(
                     local_rev_id: marker.map(|m| m.last_synced_rev.clone()),
                     app_version: l.app_version.clone(),
                     status_detail: detail,
+                    last_error: None,
                 });
             }
             (Some(l), None) => {
@@ -303,6 +307,7 @@ pub fn scan_projects(
                     local_rev_id: marker.map(|m| m.last_synced_rev.clone()),
                     app_version: l.app_version.clone(),
                     status_detail: detail,
+                    last_error: None,
                 });
             }
             (None, Some(r)) => {
@@ -337,6 +342,7 @@ pub fn scan_projects(
                     local_rev_id: None,
                     app_version: r.app_version.clone(),
                     status_detail: detail,
+                    last_error: None,
                 });
             }
             (None, None) => {}

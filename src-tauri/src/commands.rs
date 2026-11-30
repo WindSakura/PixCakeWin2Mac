@@ -43,11 +43,13 @@ pub struct ProjectRef {
 }
 
 #[tauri::command]
-pub fn get_status(state: State<'_, AppState>) -> Result<DaemonStatusSnapshot, String> {
-    state
-        .service
-        .get_status_snapshot()
-        .map_err(|e| e.to_string())
+pub async fn get_status(state: State<'_, AppState>) -> Result<DaemonStatusSnapshot, String> {
+    let svc = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        svc.get_status_snapshot().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -89,6 +91,7 @@ pub fn save_configs(
     if !local.sync_hub_dir.trim().is_empty() {
         save_hub_config(Path::new(&local.sync_hub_dir), &hub).map_err(|e| e.to_string())?;
     }
+    state.service.clear_all_failures();
     state
         .service
         .log("info", "配置已更新并同步至 Sync Hub");
@@ -114,11 +117,13 @@ pub fn set_autostart(state: State<'_, AppState>, enabled: bool) -> Result<bool, 
 }
 
 #[tauri::command]
-pub fn trigger_sync_now(state: State<'_, AppState>) -> Result<DaemonStatusSnapshot, String> {
-    state
-        .service
-        .run_sync_cycle(true)
-        .map_err(|e| e.to_string())
+pub async fn trigger_sync_now(state: State<'_, AppState>) -> Result<DaemonStatusSnapshot, String> {
+    let svc = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        svc.run_sync_cycle(true).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -203,228 +208,348 @@ pub fn batch_set_project_auto_sync(
 }
 
 #[tauri::command]
-pub fn batch_push_projects(
+pub async fn batch_push_projects(
     state: State<'_, AppState>,
     items: Vec<ProjectRef>,
 ) -> Result<String, String> {
     if items.is_empty() {
         return Err("请先选择至少一个项目".to_string());
     }
-    pixcake_core::process::ensure_pixcake_closed().map_err(|e| e.to_string())?;
-    let (local, hub) = state.service.load_configs().map_err(|e| e.to_string())?;
-    let mut ok_count = 0usize;
-    let mut err_count = 0usize;
-    let mut first_err: Option<String> = None;
+    let svc = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        svc.with_sync_lock(|| {
+            pixcake_core::process::ensure_pixcake_closed().map_err(|e| e.to_string())?;
+            let (local, hub) = svc.load_configs().map_err(|e| e.to_string())?;
+            let mut ok_count = 0usize;
+            let mut err_count = 0usize;
+            let mut first_err: Option<String> = None;
 
-    for item in items {
-        match push_project_to_hub(
-            &state.service.paths,
-            &local,
-            &hub,
-            &item.account,
-            item.project_id,
-            false,
-        ) {
-            Ok(head) => {
-                ok_count += 1;
-                state.service.log(
-                    "success",
-                    format!(
-                        "批量推送成功：「{}」({}) → {}",
-                        head.project_name, item.project_id, head.rev_id
-                    ),
-                );
-            }
-            Err(e) => {
-                err_count += 1;
-                let detail = e.to_string();
-                if first_err.is_none() {
-                    first_err = Some(detail.clone());
+            for item in items {
+                match push_project_to_hub(
+                    &svc.paths,
+                    &local,
+                    &hub,
+                    &item.account,
+                    item.project_id,
+                    false,
+                ) {
+                    Ok(head) => {
+                        ok_count += 1;
+                        svc.clear_failure(&item.account, item.project_id);
+                        svc.log(
+                            "success",
+                            format!(
+                                "批量推送成功：「{}」({}) → {}",
+                                head.project_name, item.project_id, head.rev_id
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        err_count += 1;
+                        let detail = e.to_string();
+                        svc.record_failure(&item.account, item.project_id, None, &detail);
+                        if first_err.is_none() {
+                            first_err = Some(detail.clone());
+                        }
+                        svc.log(
+                            "warn",
+                            format!("批量推送跳过项目 {}：{}", item.project_id, detail),
+                        );
+                    }
                 }
-                state.service.log(
-                    "warn",
-                    format!("批量推送跳过项目 {}：{}", item.project_id, detail),
-                );
             }
-        }
-    }
 
-    if ok_count == 0 && err_count > 0 {
-        return Err(format!(
-            "批量推送未完成（{} 个失败）：{}",
-            err_count,
-            first_err.unwrap_or_default()
-        ));
-    }
-    let summary = if err_count == 0 {
-        format!("批量推送完成：成功 {} 个项目", ok_count)
-    } else {
-        format!("批量推送完成：成功 {} 个，跳过/失败 {} 个", ok_count, err_count)
-    };
-    state.service.log("info", &summary);
-    Ok(summary)
+            if ok_count == 0 && err_count > 0 {
+                return Err(format!(
+                    "批量推送未完成（{} 个失败）：{}",
+                    err_count,
+                    first_err.unwrap_or_default()
+                ));
+            }
+            let summary = if err_count == 0 {
+                format!("批量推送完成：成功 {} 个项目", ok_count)
+            } else {
+                format!("批量推送完成：成功 {} 个，跳过/失败 {} 个", ok_count, err_count)
+            };
+            svc.log("info", &summary);
+            Ok(summary)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn batch_pull_projects(
+pub async fn batch_pull_projects(
     state: State<'_, AppState>,
     items: Vec<ProjectRef>,
+    allow_missing: Option<bool>,
 ) -> Result<String, String> {
     if items.is_empty() {
         return Err("请先选择至少一个项目".to_string());
     }
-    pixcake_core::process::ensure_pixcake_closed().map_err(|e| e.to_string())?;
-    let (local, hub) = state.service.load_configs().map_err(|e| e.to_string())?;
-    let mut applied_count = 0usize;
-    let mut unchanged_count = 0usize;
-    let mut err_count = 0usize;
-    let mut first_err: Option<String> = None;
+    let allow_missing = allow_missing.unwrap_or(false);
+    let svc = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        svc.with_sync_lock(|| {
+            pixcake_core::process::ensure_pixcake_closed().map_err(|e| e.to_string())?;
+            let (local, hub) = svc.load_configs().map_err(|e| e.to_string())?;
+            let mut applied_count = 0usize;
+            let mut unchanged_count = 0usize;
+            let mut err_count = 0usize;
+            let mut first_err: Option<String> = None;
 
-    for item in items {
-        match pull_project_from_hub(
-            &state.service.paths,
-            &local,
-            &hub,
-            &item.account,
-            item.project_id,
-            false,
-            false,
-            false,
-        ) {
-            Ok(outcome) => {
-                if outcome.applied {
-                    applied_count += 1;
-                    state.service.log(
-                        "success",
-                        format!(
-                            "批量拉取成功：「{}」({}) 已更新到本机",
-                            outcome.report.project_name, item.project_id
-                        ),
+            for item in items {
+                match pull_project_from_hub(
+                    &svc.paths,
+                    &local,
+                    &hub,
+                    &item.account,
+                    item.project_id,
+                    false,
+                    allow_missing,
+                    false,
+                ) {
+                    Ok(outcome) => {
+                        svc.clear_failure(&item.account, item.project_id);
+                        if outcome.applied {
+                            applied_count += 1;
+                            svc.log(
+                                "success",
+                                format!(
+                                    "批量拉取成功：「{}」({}) 已更新到本机",
+                                    outcome.report.project_name, item.project_id
+                                ),
+                            );
+                        } else {
+                            unchanged_count += 1;
+                        }
+                    }
+                    Err(e) => {
+                        err_count += 1;
+                        let detail = e.to_string();
+                        svc.record_failure(&item.account, item.project_id, None, &detail);
+                        if first_err.is_none() {
+                            first_err = Some(detail.clone());
+                        }
+                        svc.log(
+                            "warn",
+                            format!("批量拉取跳过项目 {}：{}", item.project_id, detail),
+                        );
+                    }
+                }
+            }
+
+            if applied_count > 0 {
+                svc.invalidate_backup_cache();
+            }
+
+            if applied_count == 0 && unchanged_count == 0 && err_count > 0 {
+                return Err(format!(
+                    "批量拉取未完成（{} 个失败）：{}",
+                    err_count,
+                    first_err.unwrap_or_default()
+                ));
+            }
+            let summary = match (applied_count, unchanged_count, err_count) {
+                (a, 0, 0) => format!("批量拉取完成：已导入/更新 {} 个项目", a),
+                (0, u, 0) => format!("所选 {} 个项目均已是最新", u),
+                (a, u, 0) => format!("批量拉取完成：更新 {} 个，已是最新 {} 个", a, u),
+                (a, u, e) => {
+                    format!("批量拉取完成：更新 {} 个，最新 {} 个，跳过/失败 {} 个", a, u, e)
+                }
+            };
+            svc.log("info", &summary);
+            Ok(summary)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn push_project(
+    state: State<'_, AppState>,
+    account: String,
+    project_id: i64,
+    force: bool,
+) -> Result<String, String> {
+    let svc = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        svc.with_sync_lock(|| {
+            let (local, hub) = svc.load_configs().map_err(|e| e.to_string())?;
+            match push_project_to_hub(&svc.paths, &local, &hub, &account, project_id, force) {
+                Ok(head) => {
+                    svc.clear_failure(&account, project_id);
+                    let msg = format!(
+                        "已推送「{}」({}) → {}",
+                        head.project_name, project_id, head.rev_id
                     );
-                } else {
-                    unchanged_count += 1;
+                    svc.log("success", &msg);
+                    Ok(msg)
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    svc.record_failure(&account, project_id, None, &msg);
+                    svc.log("error", format!("推送项目 {project_id} 失败：{msg}"));
+                    Err(msg)
                 }
             }
-            Err(e) => {
-                err_count += 1;
-                let detail = e.to_string();
-                if first_err.is_none() {
-                    first_err = Some(detail.clone());
-                }
-                state.service.log(
-                    "warn",
-                    format!("批量拉取跳过项目 {}：{}", item.project_id, detail),
-                );
-            }
-        }
-    }
-
-    if applied_count == 0 && unchanged_count == 0 && err_count > 0 {
-        return Err(format!(
-            "批量拉取未完成（{} 个失败）：{}",
-            err_count,
-            first_err.unwrap_or_default()
-        ));
-    }
-    let summary = match (applied_count, unchanged_count, err_count) {
-        (a, 0, 0) => format!("批量拉取完成：已导入/更新 {} 个项目", a),
-        (0, u, 0) => format!("所选 {} 个项目均已是最新", u),
-        (a, u, 0) => format!("批量拉取完成：更新 {} 个，已是最新 {} 个", a, u),
-        (a, u, e) => format!("批量拉取完成：更新 {} 个，最新 {} 个，跳过/失败 {} 个", a, u, e),
-    };
-    state.service.log("info", &summary);
-    Ok(summary)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn push_project(
+pub async fn pull_project(
     state: State<'_, AppState>,
     account: String,
     project_id: i64,
     force: bool,
+    allow_missing: Option<bool>,
 ) -> Result<String, String> {
-    let (local, hub) = state.service.load_configs().map_err(|e| e.to_string())?;
-    let head = push_project_to_hub(
-        &state.service.paths,
-        &local,
-        &hub,
-        &account,
-        project_id,
-        force,
-    )
-    .map_err(|e| e.to_string())?;
-    let msg = format!("已推送「{}」({}) → {}", head.project_name, project_id, head.rev_id);
-    state.service.log("success", &msg);
-    Ok(msg)
+    let allow_missing = allow_missing.unwrap_or(false);
+    let svc = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        svc.with_sync_lock(|| {
+            let (local, hub) = svc.load_configs().map_err(|e| e.to_string())?;
+            match pull_project_from_hub(
+                &svc.paths,
+                &local,
+                &hub,
+                &account,
+                project_id,
+                force,
+                allow_missing,
+                false,
+            ) {
+                Ok(outcome) => {
+                    svc.clear_failure(&account, project_id);
+                    if outcome.applied {
+                        svc.invalidate_backup_cache();
+                    }
+                    let msg = if outcome.applied {
+                        format!(
+                            "已导入/更新「{}」({}) 到本机像素蛋糕",
+                            outcome.report.project_name, project_id
+                        )
+                    } else {
+                        format!("项目 {project_id} 已是最新，无需重复导入")
+                    };
+                    svc.log("success", &msg);
+                    Ok(msg)
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    svc.record_failure(&account, project_id, None, &msg);
+                    svc.log("error", format!("拉取项目 {project_id} 失败：{msg}"));
+                    Err(msg)
+                }
+            }
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn pull_project(
-    state: State<'_, AppState>,
-    account: String,
-    project_id: i64,
-    force: bool,
-) -> Result<String, String> {
-    let (local, hub) = state.service.load_configs().map_err(|e| e.to_string())?;
-    let outcome = pull_project_from_hub(
-        &state.service.paths,
-        &local,
-        &hub,
-        &account,
-        project_id,
-        force,
-        false,
-        false,
-    )
-    .map_err(|e| e.to_string())?;
-    let msg = if outcome.applied {
-        format!(
-            "已导入/更新「{}」({}) 到本机像素蛋糕",
-            outcome.report.project_name, project_id
-        )
-    } else {
-        format!("项目 {project_id} 已是最新，无需重复导入")
-    };
-    state.service.log("success", &msg);
-    Ok(msg)
-}
-
-#[tauri::command]
-pub fn resolve_conflict(
+pub async fn resolve_conflict(
     state: State<'_, AppState>,
     account: String,
     project_id: i64,
     resolution: String,
 ) -> Result<String, String> {
-    let (local, hub) = state.service.load_configs().map_err(|e| e.to_string())?;
-    let res = match resolution.as_str() {
-        "keep_local" => ConflictResolution::KeepLocal,
-        "use_remote" => ConflictResolution::UseRemote,
-        other => return Err(format!("未知冲突决策：{other}")),
-    };
-    let msg = core_resolve_conflict(
-        &state.service.paths,
-        &local,
-        &hub,
-        &account,
-        project_id,
-        res,
-        false,
-    )
-    .map_err(|e| e.to_string())?;
-    state.service.log("success", &msg);
-    Ok(msg)
+    let svc = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        svc.with_sync_lock(|| {
+            let (local, hub) = svc.load_configs().map_err(|e| e.to_string())?;
+            let res = match resolution.as_str() {
+                "keep_local" => ConflictResolution::KeepLocal,
+                "use_remote" => ConflictResolution::UseRemote,
+                other => return Err(format!("未知冲突决策：{other}")),
+            };
+            let msg = core_resolve_conflict(
+                &svc.paths,
+                &local,
+                &hub,
+                &account,
+                project_id,
+                res,
+                false,
+            )
+            .map_err(|e| e.to_string())?;
+            svc.clear_failure(&account, project_id);
+            svc.invalidate_backup_cache();
+            svc.log("success", &msg);
+            Ok(msg)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn rollback_backup(
+pub async fn rollback_backup(
     state: State<'_, AppState>,
     journal_dir: String,
 ) -> Result<String, String> {
-    let st = rollback_import(Path::new(&journal_dir), false).map_err(|e| e.to_string())?;
-    let msg = format!("已回滚项目「{}」({})", st.project_name, st.project_id);
-    state.service.log("warn", &msg);
-    Ok(msg)
+    let svc = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        svc.with_sync_lock(|| {
+            let st = rollback_import(Path::new(&journal_dir), false).map_err(|e| e.to_string())?;
+            svc.invalidate_backup_cache();
+            let msg = format!("已回滚项目「{}」({})", st.project_name, st.project_id);
+            svc.log("warn", &msg);
+            Ok(msg)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn prune_backups(
+    state: State<'_, AppState>,
+    keep_per_project: Option<usize>,
+) -> Result<usize, String> {
+    let keep = keep_per_project.unwrap_or(3).max(1);
+    let svc = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        svc.prune_backups(keep).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn clear_logs(state: State<'_, AppState>) -> Result<DaemonStatusSnapshot, String> {
+    state.service.clear_logs();
+    state
+        .service
+        .get_status_snapshot()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn open_log_folder(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = &state.service.paths.app_dir;
+    let _ = fs::create_dir_all(dir);
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -475,6 +600,9 @@ pub fn auto_detect_mappings(state: State<'_, AppState>) -> Result<FullConfigPayl
     {
         if Path::new("/Volumes/3T-1").is_dir() {
             add_if_missing("照片盘 3T-1", "V:/", "/Volumes/3T-1");
+            if Path::new("/Volumes/3T-1/NEX5R").is_dir() {
+                add_if_missing("照片盘 3T-1（旧盘符 Y:）", "Y:/", "/Volumes/3T-1");
+            }
         }
         if Path::new("/Volumes/WDX SN770").is_dir() {
             add_if_missing("共享盘 WDX SN770", "D:/", "/Volumes/WDX SN770");
@@ -484,9 +612,26 @@ pub fn auto_detect_mappings(state: State<'_, AppState>) -> Result<FullConfigPayl
         }
     }
 
+    #[cfg(target_os = "windows")]
+    {
+        if Path::new("V:\\").is_dir() {
+            add_if_missing("照片盘 3T-1", "V:/", "/Volumes/3T-1");
+            if Path::new("V:\\NEX5R").is_dir() {
+                add_if_missing("照片盘 3T-1（旧盘符 Y:）", "Y:/", "/Volumes/3T-1");
+            }
+        }
+        if Path::new("D:\\").is_dir() {
+            add_if_missing("共享盘 WDX SN770", "D:/", "/Volumes/WDX SN770");
+        }
+        if Path::new("C:\\").is_dir() {
+            add_if_missing("Windows 系统盘", "C:/", "/Volumes/WindowsX");
+        }
+    }
+
     hub.updated_utc = chrono::Utc::now().to_rfc3339();
     hub.updated_by = local.device_name.clone();
     save_hub_config(Path::new(&local.sync_hub_dir), &hub).map_err(|e| e.to_string())?;
+    state.service.clear_all_failures();
     state.service.log("info", "已自动探测并保存常用路径映射");
     Ok(FullConfigPayload { local, hub })
 }

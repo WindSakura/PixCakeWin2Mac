@@ -597,6 +597,13 @@ struct InspectPlan {
     report: InspectReport,
 }
 
+fn is_ephemeral_cache_path(raw: &str) -> bool {
+    let lower = raw.replace('\\', "/").to_ascii_lowercase();
+    lower.contains("/thumbnail_cache/")
+        || lower.contains("/craftexport/")
+        || (lower.contains("/.photo_craft_") && lower.ends_with(".tsq"))
+}
+
 fn plan_attachment(
     entry: &PathReference,
     snapshot_root: &Path,
@@ -739,6 +746,7 @@ fn build_inspect_plan(
 
     let mut originals_resolved = Vec::new();
     let mut originals_missing = Vec::new();
+    let mut ephemeral_orig_missing = 0usize;
     let mut active_att_resolved = Vec::new();
     let mut active_att_missing = Vec::new();
     let mut hist_att_resolved = Vec::new();
@@ -780,6 +788,8 @@ fn build_inspect_plan(
                     source: None,
                     target: Some(target_str),
                 });
+            } else if is_ephemeral_cache_path(&entry.windows_path) {
+                ephemeral_orig_missing += 1;
             } else {
                 originals_missing.push(entry.clone());
             }
@@ -793,7 +803,8 @@ fn build_inspect_plan(
                 rules,
             )?;
             let target_str = dest.map(|d| d.to_string_lossy().replace('\\', "/"));
-            let is_hist = is_non_fatal_attachment_table(&entry.table);
+            let is_hist = is_non_fatal_attachment_table(&entry.table)
+                || is_ephemeral_cache_path(&entry.windows_path);
             let planned = PlannedAsset {
                 entry: entry.clone(),
                 source: source.clone(),
@@ -813,6 +824,12 @@ fn build_inspect_plan(
         }
     }
 
+    if ephemeral_orig_missing > 0 {
+        warnings.push(format!(
+            "有 {} 条创意图/临时缓存引用已被像素蛋糕清理，已自动忽略不影响导入。",
+            ephemeral_orig_missing
+        ));
+    }
     if !originals_missing.is_empty() {
         blockers.push(format!(
             "有 {} 条原图引用未在本机找到（请检查路径映射规则）。",
@@ -1540,4 +1557,27 @@ pub fn list_backups(journal_roots: &[PathBuf]) -> Vec<BackupSummary> {
     }
     out.sort_by(|a, b| b.state.created_utc.cmp(&a.state.created_utc));
     out
+}
+
+/// Remove rolled-back backup journals and older backup journals beyond `keep_per_project` per project.
+pub fn prune_old_backups(journal_roots: &[PathBuf], keep_per_project: usize) -> usize {
+    let backups = list_backups(journal_roots);
+    let mut seen_per_project: HashMap<(String, i64), usize> = HashMap::new();
+    let mut removed = 0usize;
+    for bak in backups {
+        let key = (bak.state.account.clone(), bak.state.project_id);
+        let should_delete = if bak.state.status == "rolled_back" {
+            true
+        } else {
+            let cnt = seen_per_project.entry(key).or_insert(0);
+            *cnt += 1;
+            *cnt > keep_per_project
+        };
+        if should_delete && bak.journal_dir.is_dir() && !bak.journal_dir.is_symlink() {
+            if fs::remove_dir_all(&bak.journal_dir).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }

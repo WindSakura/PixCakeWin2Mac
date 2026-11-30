@@ -5,6 +5,7 @@ package bridge
 import kotlinx.coroutines.await
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.addJsonObject
@@ -111,7 +112,10 @@ object TauriBridge {
         },
     )
 
-    suspend fun batchPullProjects(items: List<Pair<String, Long>>): Result<String> = call(
+    suspend fun batchPullProjects(
+        items: List<Pair<String, Long>>,
+        allowMissing: Boolean = false,
+    ): Result<String> = call(
         "batch_pull_projects",
         buildJsonObject {
             put(
@@ -125,6 +129,7 @@ object TauriBridge {
                     }
                 },
             )
+            put("allowMissing", allowMissing)
         },
     )
 
@@ -137,12 +142,18 @@ object TauriBridge {
         },
     )
 
-    suspend fun pullProject(account: String, projectId: Long, force: Boolean = false): Result<String> = call(
+    suspend fun pullProject(
+        account: String,
+        projectId: Long,
+        force: Boolean = false,
+        allowMissing: Boolean = false,
+    ): Result<String> = call(
         "pull_project",
         buildJsonObject {
             put("account", account)
             put("projectId", projectId)
             put("force", force)
+            put("allowMissing", allowMissing)
         },
     )
 
@@ -159,6 +170,15 @@ object TauriBridge {
         "rollback_backup",
         buildJsonObject { put("journalDir", journalDir) },
     )
+
+    suspend fun pruneBackups(keepPerProject: Int = 3): Result<Int> = call(
+        "prune_backups",
+        buildJsonObject { put("keepPerProject", keepPerProject) },
+    )
+
+    suspend fun clearLogs(): Result<DaemonStatusSnapshot> = call("clear_logs")
+
+    suspend fun openLogFolder(): Result<Unit> = call<JsonElement>("open_log_folder").map { }
 
     suspend fun checkMappings(): Result<List<MappingCheckResult>> = call("check_mappings")
 

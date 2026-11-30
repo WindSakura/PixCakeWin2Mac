@@ -2,6 +2,7 @@ package ui
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -220,8 +222,10 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
     LaunchedEffect(Unit) {
         refreshAll()
         while (true) {
-            delay(4000)
-            TauriBridge.getStatus().onSuccess { status = it }
+            delay(6000)
+            if (!busy) {
+                TauriBridge.getStatus().onSuccess { status = it }
+            }
         }
     }
 
@@ -276,7 +280,7 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                         ) {
                             AppTab.entries.forEachIndexed { index, tab ->
                                 val badge = when (tab) {
-                                    AppTab.Projects -> status.conflictCount.takeIf { it > 0 }
+                                    AppTab.Projects -> (status.conflictCount + status.failedCount).takeIf { it > 0 }
                                     AppTab.Activity -> status.pendingQueue.size.takeIf { it > 0 }
                                     else -> null
                                 }
@@ -407,12 +411,11 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                 onToggleSelect = { key ->
                                     selectedKeys = if (key in selectedKeys) selectedKeys - key else selectedKeys + key
                                 },
-                                onToggleSelectAll = {
-                                    val allKeys = status.projects.mapTo(HashSet()) { projectSelectionKey(it) }
-                                    selectedKeys = if (selectedKeys.size == allKeys.size && allKeys.isNotEmpty()) {
-                                        emptySet()
+                                onToggleSelectAll = { visibleKeys ->
+                                    selectedKeys = if (visibleKeys.isNotEmpty() && visibleKeys.all { it in selectedKeys }) {
+                                        selectedKeys - visibleKeys
                                     } else {
-                                        allKeys
+                                        selectedKeys + visibleKeys
                                     }
                                 },
                                 onSyncNow = { triggerSync() },
@@ -447,15 +450,18 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                         busy = false
                                     }
                                 },
-                                onPull = { proj ->
+                                onPull = { proj, allowMissing ->
                                     scope.launch {
                                         busy = true
-                                        TauriBridge.pullProject(proj.account, proj.projectId, false)
+                                        TauriBridge.pullProject(proj.account, proj.projectId, false, allowMissing)
                                             .onSuccess { msg ->
                                                 snackbarHostState.showSnackbar(msg)
                                                 refreshAll()
                                             }
-                                            .onFailure { snackbarHostState.showSnackbar("拉取失败：${it.message}") }
+                                            .onFailure {
+                                                snackbarHostState.showSnackbar("拉取失败：${it.message}")
+                                                refreshAll()
+                                            }
                                         busy = false
                                     }
                                 },
@@ -476,6 +482,21 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                             AppTab.Activity -> ActivityPage(
                                 status = status,
                                 onSyncNow = { triggerSync() },
+                                onClearLogs = {
+                                    scope.launch {
+                                        TauriBridge.clearLogs()
+                                            .onSuccess {
+                                                status = it
+                                                snackbarHostState.showSnackbar("已清空本地同步日志")
+                                            }
+                                    }
+                                },
+                                onOpenLogFolder = {
+                                    scope.launch {
+                                        TauriBridge.openLogFolder()
+                                            .onFailure { snackbarHostState.showSnackbar("打开日志目录失败：${it.message}") }
+                                    }
+                                },
                             )
 
                             AppTab.Backups -> BackupsPage(
@@ -490,6 +511,18 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                                 refreshAll()
                                             }
                                             .onFailure { snackbarHostState.showSnackbar("回滚失败：${it.message}") }
+                                        busy = false
+                                    }
+                                },
+                                onPruneBackups = {
+                                    scope.launch {
+                                        busy = true
+                                        TauriBridge.pruneBackups(3)
+                                            .onSuccess { removed ->
+                                                snackbarHostState.showSnackbar("已清理 $removed 份旧备份")
+                                                refreshAll()
+                                            }
+                                            .onFailure { snackbarHostState.showSnackbar("清理备份失败：${it.message}") }
                                         busy = false
                                     }
                                 },
@@ -533,6 +566,14 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
     }
 }
 
+private enum class ProjectFilter(val label: String) {
+    All("全部"),
+    Pending("待同步"),
+    Failed("失败"),
+    Conflict("冲突"),
+    Synced("已同步"),
+}
+
 @Composable
 private fun ProjectsPage(
     status: DaemonStatusSnapshot,
@@ -543,17 +584,39 @@ private fun ProjectsPage(
     onEnterSelection: (String?) -> Unit,
     onExitSelection: () -> Unit,
     onToggleSelect: (String) -> Unit,
-    onToggleSelectAll: () -> Unit,
+    onToggleSelectAll: (Set<String>) -> Unit,
     onSyncNow: () -> Unit,
     onTogglePause: () -> Unit,
     onToggleAutoSync: (Long, Boolean) -> Unit,
     onPush: (SyncedProjectView) -> Unit,
-    onPull: (SyncedProjectView) -> Unit,
+    onPull: (SyncedProjectView, Boolean) -> Unit,
     onResolveConflict: (SyncedProjectView, String) -> Unit,
 ) {
     var conflictTarget by remember { mutableStateOf<SyncedProjectView?>(null) }
+    var searchQuery by remember { mutableStateOf("") }
+    var activeFilter by remember { mutableStateOf(ProjectFilter.All) }
     val colors = COUITheme.colorScheme
-    val allSelected = status.projects.isNotEmpty() && selectedKeys.size == status.projects.size
+
+    val filteredProjects = remember(status.projects, searchQuery, activeFilter) {
+        val q = searchQuery.trim().lowercase()
+        status.projects.filter { proj ->
+            val matchesFilter = when (activeFilter) {
+                ProjectFilter.All -> true
+                ProjectFilter.Pending -> proj.status in setOf("local_ahead", "remote_ahead", "local_only", "remote_only", "pending_apply")
+                ProjectFilter.Failed -> !proj.lastError.isNullOrBlank() || proj.status == "missing_local_db"
+                ProjectFilter.Conflict -> proj.status == "conflict"
+                ProjectFilter.Synced -> proj.status == "synced"
+            }
+            val matchesSearch = q.isEmpty() ||
+                proj.name.lowercase().contains(q) ||
+                proj.projectId.toString().contains(q)
+            matchesFilter && matchesSearch
+        }
+    }
+    val visibleKeys = remember(filteredProjects) {
+        filteredProjects.mapTo(HashSet()) { projectSelectionKey(it) }
+    }
+    val allVisibleSelected = visibleKeys.isNotEmpty() && visibleKeys.all { it in selectedKeys }
 
     CouiPage(
         title = if (selectionMode) {
@@ -578,8 +641,8 @@ private fun ProjectsPage(
         actions = {
             if (selectionMode) {
                 TextButton(
-                    text = if (allSelected) "取消全选" else "全选",
-                    onClick = onToggleSelectAll,
+                    text = if (allVisibleSelected) "取消全选" else "全选",
+                    onClick = { onToggleSelectAll(visibleKeys) },
                     colors = ButtonDefaults.textButtonColorsBorderless(),
                     minHeight = 36.dp,
                     insideMargin = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
@@ -670,6 +733,7 @@ private fun ProjectsPage(
                 Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp)) {
                     val (dotColor, statusTitle) = when {
                         status.conflictCount > 0 -> colors.error to "存在 ${status.conflictCount} 个双端冲突待处理"
+                        status.failedCount > 0 -> colors.error to "存在 ${status.failedCount} 个同步失败项目"
                         status.pixcakeRunning -> colors.orange to "像素蛋糕运行中 · 写库操作自动排队"
                         status.autoSyncPaused -> colors.labelTertiary to "后台自动同步已暂停"
                         busy -> colors.primary to "正在扫描并同步项目…"
@@ -732,11 +796,60 @@ private fun ProjectsPage(
                             if (status.pendingQueue.isNotEmpty()) colors.orange else colors.labelSecondary,
                         )
                         StatDivider()
+                        val issueTotal = status.conflictCount + status.failedCount
                         StatColumn(
-                            "冲突",
-                            status.conflictCount.toString(),
-                            if (status.conflictCount > 0) colors.error else colors.success,
+                            "异常/冲突",
+                            issueTotal.toString(),
+                            if (issueTotal > 0) colors.error else colors.success,
                         )
+                    }
+                }
+            }
+        }
+
+        if (status.projects.isNotEmpty()) {
+            item(key = "search_and_filter") {
+                Column(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 8.dp)) {
+                    TextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        label = "搜索项目名称或 ID…",
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        ProjectFilter.entries.forEach { filter ->
+                            val count = when (filter) {
+                                ProjectFilter.All -> status.projects.size
+                                ProjectFilter.Pending -> status.projects.count {
+                                    it.status in setOf("local_ahead", "remote_ahead", "local_only", "remote_only", "pending_apply")
+                                }
+                                ProjectFilter.Failed -> status.projects.count {
+                                    !it.lastError.isNullOrBlank() || it.status == "missing_local_db"
+                                }
+                                ProjectFilter.Conflict -> status.projects.count { it.status == "conflict" }
+                                ProjectFilter.Synced -> status.projects.count { it.status == "synced" }
+                            }
+                            val selected = activeFilter == filter
+                            TextButton(
+                                text = "${filter.label} ($count)",
+                                onClick = { activeFilter = filter },
+                                colors = if (selected) {
+                                    ButtonDefaults.textButtonColorsPrimary()
+                                } else {
+                                    ButtonDefaults.textButtonColors()
+                                },
+                                minHeight = 32.dp,
+                                insideMargin = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -749,9 +862,14 @@ private fun ProjectsPage(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(modifier = Modifier.weight(1f)) {
-                    PreferenceCategory(title = "项目列表（${status.projects.size}）")
+                    val headerText = if (filteredProjects.size == status.projects.size) {
+                        "项目列表（${status.projects.size}）"
+                    } else {
+                        "筛选结果（${filteredProjects.size} / ${status.projects.size}）"
+                    }
+                    PreferenceCategory(title = headerText)
                 }
-                if (status.projects.isNotEmpty() && !selectionMode) {
+                if (filteredProjects.isNotEmpty() && !selectionMode) {
                     TextButton(
                         text = "多选",
                         onClick = { onEnterSelection(null) },
@@ -775,12 +893,27 @@ private fun ProjectsPage(
                     )
                 }
             }
+        } else if (filteredProjects.isEmpty()) {
+            item(key = "empty_filtered_projects") {
+                Card(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp)) {
+                    EmptyState(
+                        title = "没有匹配的项目",
+                        subtitle = "尝试清除搜索关键词或切换筛选状态",
+                        actionText = "重置筛选",
+                        onActionClick = {
+                            searchQuery = ""
+                            activeFilter = ProjectFilter.All
+                        },
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                    )
+                }
+            }
         } else {
             items(
-                count = status.projects.size,
-                key = { "${status.projects[it].account}_${status.projects[it].projectId}" },
+                count = filteredProjects.size,
+                key = { "${filteredProjects[it].account}_${filteredProjects[it].projectId}" },
             ) { idx ->
-                val proj = status.projects[idx]
+                val proj = filteredProjects[idx]
                 val key = projectSelectionKey(proj)
                 ProjectCard(
                     proj = proj,
@@ -792,7 +925,8 @@ private fun ProjectsPage(
                     onLongPressSelect = { onEnterSelection(key) },
                     onToggleAutoSync = { onToggleAutoSync(proj.projectId, it) },
                     onPush = { onPush(proj) },
-                    onPull = { onPull(proj) },
+                    onPull = { onPull(proj, false) },
+                    onPullAllowMissing = { onPull(proj, true) },
                     onOpenConflict = { conflictTarget = proj },
                 )
             }
@@ -840,6 +974,7 @@ private fun ProjectCard(
     onToggleAutoSync: (Boolean) -> Unit,
     onPush: () -> Unit,
     onPull: () -> Unit,
+    onPullAllowMissing: () -> Unit,
     onOpenConflict: () -> Unit,
 ) {
     val colors = COUITheme.colorScheme
@@ -900,6 +1035,16 @@ private fun ProjectCard(
                                 contentColor = badgeFg,
                             ),
                         )
+                        if (!proj.lastError.isNullOrBlank()) {
+                            Spacer(Modifier.width(6.dp))
+                            TagView(
+                                text = "同步失败",
+                                colors = TagViewDefaults.tagViewColors(
+                                    containerColor = colors.error.copy(alpha = 0.14f),
+                                    contentColor = colors.error,
+                                ),
+                            )
+                        }
                         if (selectionMode && proj.autoSync) {
                             Spacer(Modifier.width(6.dp))
                             TagView(
@@ -935,7 +1080,14 @@ private fun ProjectCard(
                 }
             }
 
-            if (proj.statusDetail.isNotBlank()) {
+            if (!proj.lastError.isNullOrBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "失败原因：${proj.lastError}",
+                    style = COUITheme.textStyles.bodyXS,
+                    color = colors.error,
+                )
+            } else if (proj.statusDetail.isNotBlank()) {
                 Spacer(Modifier.height(6.dp))
                 Text(
                     text = proj.statusDetail,
@@ -962,6 +1114,19 @@ private fun ProjectCard(
                             insideMargin = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                         )
                     } else {
+                        val isMissingFileErr = !proj.lastError.isNullOrBlank() &&
+                            (proj.lastError.contains("未在本机找到") || proj.lastError.contains("缺失"))
+                        if (proj.hasRemote && isMissingFileErr) {
+                            TextButton(
+                                text = "忽略缺失导入",
+                                onClick = onPullAllowMissing,
+                                enabled = !busy && !pixcakeRunning,
+                                colors = ButtonDefaults.textButtonColors(),
+                                minHeight = 34.dp,
+                                insideMargin = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
                         if (proj.hasLocal && proj.status != "missing_local_db") {
                             TextButton(
                                 text = if (proj.status == "local_ahead") "推送更新" else "推送到同步仓",
@@ -1002,12 +1167,30 @@ private fun ProjectCard(
 private fun ActivityPage(
     status: DaemonStatusSnapshot,
     onSyncNow: () -> Unit,
+    onClearLogs: () -> Unit,
+    onOpenLogFolder: () -> Unit,
 ) {
+    var errorsOnly by remember { mutableStateOf(false) }
     val colors = COUITheme.colorScheme
+    val visibleLogs = remember(status.recentLogs, errorsOnly) {
+        val base = if (errorsOnly) {
+            status.recentLogs.filter { it.level == "error" || it.level == "warn" }
+        } else {
+            status.recentLogs
+        }
+        base.take(80)
+    }
+
     CouiPage(
         title = "动态与队列",
         topBarStyle = CouiTopBarStyle.SettingsHome,
         actions = {
+            IconButton(onClick = onOpenLogFolder) {
+                Icon(COUIIcons.Folder, contentDescription = "打开日志目录", tint = colors.labelPrimary)
+            }
+            IconButton(onClick = onClearLogs) {
+                Icon(COUIIcons.Delete, contentDescription = "清空日志", tint = colors.labelPrimary)
+            }
             IconButton(onClick = onSyncNow) {
                 Icon(COUIIcons.Refresh, contentDescription = "刷新", tint = colors.primary)
             }
@@ -1083,13 +1266,32 @@ private fun ActivityPage(
         }
 
         item(key = "logs_section") {
-            PreferenceCategory(title = "近期同步日志")
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(end = 16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(modifier = Modifier.weight(1f)) {
+                    PreferenceCategory(title = "近期同步日志（已自动落盘 pixcake-sync.log）")
+                }
+                TextButton(
+                    text = if (errorsOnly) "显示全部" else "仅看错误",
+                    onClick = { errorsOnly = !errorsOnly },
+                    colors = if (errorsOnly) {
+                        ButtonDefaults.textButtonColorsPrimary()
+                    } else {
+                        ButtonDefaults.textButtonColorsBorderless()
+                    },
+                    minHeight = 30.dp,
+                    insideMargin = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
             Card(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp)) {
-                if (status.recentLogs.isEmpty()) {
-                    BasicComponent(title = "暂无日志")
+                if (visibleLogs.isEmpty()) {
+                    BasicComponent(title = if (errorsOnly) "当前无错误或警告日志" else "暂无日志")
                 } else {
                     CardListGroup {
-                        status.recentLogs.take(30).forEach { log ->
+                        visibleLogs.forEach { log ->
                             val dot = when (log.level) {
                                 "success" -> colors.success
                                 "error" -> colors.error
@@ -1123,16 +1325,50 @@ private fun BackupsPage(
     backups: List<BackupSummary>,
     pixcakeRunning: Boolean,
     onRollback: (BackupSummary) -> Unit,
+    onPruneBackups: () -> Unit,
 ) {
     var rollbackTarget by remember { mutableStateOf<BackupSummary?>(null) }
+    var showPruneConfirm by remember { mutableStateOf(false) }
     val colors = COUITheme.colorScheme
 
     CouiPage(
         title = "备份与回滚",
         topBarStyle = CouiTopBarStyle.SettingsHome,
+        actions = {
+            if (backups.isNotEmpty()) {
+                TextButton(
+                    text = "清理旧备份",
+                    onClick = { showPruneConfirm = true },
+                    colors = ButtonDefaults.textButtonColorsBorderless(),
+                    minHeight = 36.dp,
+                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                )
+            }
+        },
         overlays = {
             val target = rollbackTarget
             val blur = panelBlur(MaterialBlurDefaults::dialog)
+            OverlayDialog(
+                show = showPruneConfirm,
+                title = "清理旧备份释放空间？",
+                summary = "将为每个项目保留最新 3 份安全回滚备份，并删除更早的备份与已回滚记录。",
+                backgroundModifier = blur?.backgroundModifier ?: Modifier,
+                backgroundColor = blur?.backgroundColor ?: DialogDefaults.backgroundColor(),
+                materialStroke = blur != null,
+                onDismissRequest = { showPruneConfirm = false },
+            ) {
+                DialogButtonBar(
+                    negative = DialogButtonBarAction("取消", onClick = { showPruneConfirm = false }),
+                    positive = DialogButtonBarAction(
+                        text = "确认清理",
+                        recommended = true,
+                        onClick = {
+                            showPruneConfirm = false
+                            onPruneBackups()
+                        },
+                    ),
+                )
+            }
             OverlayDialog(
                 show = target != null,
                 title = "确认回滚此操作？",

@@ -65,6 +65,7 @@ data class SyncedProjectView(
     val localRevId: String? = null,
     val appVersion: String? = null,
     val statusDetail: String = "",
+    val lastError: String? = null,
 )
 
 @Serializable
@@ -116,6 +117,7 @@ data class DaemonStatusSnapshot(
     val syncState: String = "idle",
     val lastScanUtc: String? = null,
     val conflictCount: Int = 0,
+    val failedCount: Int = 0,
     val pendingQueue: List<PendingApplyItem> = emptyList(),
     val projects: List<SyncedProjectView> = emptyList(),
     val recentLogs: List<LogEntry> = emptyList(),

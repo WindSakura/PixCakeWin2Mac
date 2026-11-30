@@ -4,14 +4,46 @@ mod commands;
 use commands::AppState;
 use pixcake_core::config::{detect_runtime_paths, load_local_config, save_local_config};
 use pixcake_core::daemon::SyncEngineService;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, RunEvent, WindowEvent};
 
+const SINGLE_INSTANCE_ADDR: &str = "127.0.0.1:47391";
+const SINGLE_INSTANCE_HELLO: &[u8] = b"PIXCAKE_SYNC_SHOW_V1";
+const SINGLE_INSTANCE_ACK: &[u8] = b"PIXCAKE_SYNC_OK_V1";
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let start_in_background = std::env::args().any(|a| a == "--background");
+    let instance_listener = match TcpListener::bind(SINGLE_INSTANCE_ADDR) {
+        Ok(l) => Some(l),
+        Err(_) => {
+            if let Ok(mut stream) = TcpStream::connect_timeout(
+                &SINGLE_INSTANCE_ADDR.parse().unwrap(),
+                Duration::from_millis(400),
+            ) {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+                let msg = if start_in_background {
+                    b"PIXCAKE_SYNC_PING_V1".as_slice()
+                } else {
+                    SINGLE_INSTANCE_HELLO
+                };
+                if stream.write_all(msg).is_ok() {
+                    let mut buf = [0u8; 32];
+                    if let Ok(n) = stream.read(&mut buf) {
+                        if &buf[..n] == SINGLE_INSTANCE_ACK {
+                            return;
+                        }
+                    }
+                }
+            }
+            None
+        }
+    };
     let paths = detect_runtime_paths(None);
     let service = SyncEngineService::new(paths);
 
@@ -51,6 +83,31 @@ pub fn run() {
             service: service.clone(),
         })
         .setup(move |app| {
+            // Wake main window when a duplicate instance is launched
+            if let Some(listener) = instance_listener {
+                let wake_handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    for stream in listener.incoming().flatten() {
+                        let mut s = stream;
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
+                        let mut buf = [0u8; 32];
+                        if let Ok(n) = s.read(&mut buf) {
+                            let req = &buf[..n];
+                            if req == SINGLE_INSTANCE_HELLO {
+                                let _ = s.write_all(SINGLE_INSTANCE_ACK);
+                                if let Some(win) = wake_handle.get_webview_window("main") {
+                                    let _ = win.show();
+                                    let _ = win.unminimize();
+                                    let _ = win.set_focus();
+                                }
+                            } else if req == b"PIXCAKE_SYNC_PING_V1" {
+                                let _ = s.write_all(SINGLE_INSTANCE_ACK);
+                            }
+                        }
+                    }
+                });
+            }
+
             // If launched at login with --background, stay silently in the menu bar / system tray
             if start_in_background {
                 if let Some(win) = app.get_webview_window("main") {
@@ -149,6 +206,9 @@ pub fn run() {
             commands::pull_project,
             commands::resolve_conflict,
             commands::rollback_backup,
+            commands::prune_backups,
+            commands::clear_logs,
+            commands::open_log_folder,
             commands::check_mappings,
             commands::auto_detect_mappings,
             commands::load_system_cjk_font,

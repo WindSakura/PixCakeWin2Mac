@@ -6,10 +6,11 @@ use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, UNIX_EPOCH};
 
 pub const INDEX_RELATIVES: [&str; 2] = ["db/personal/user-base.db", "db/user-base.db"];
 
@@ -27,7 +28,66 @@ pub const PATH_FIELDS: [(&str, &str, &str); 10] = [
     ("scene_enhance_cache", "cachePath", "attachment"),
 ];
 
-pub const NON_FATAL_ATTACHMENT_TABLES: [&str; 1] = ["thumb_opt_record_bak"];
+pub const NON_FATAL_ATTACHMENT_TABLES: [&str; 3] = [
+    "thumb_opt_record_bak",
+    "cloud_preset_record_v2",
+    "scene_enhance_cache",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DbFileStamp {
+    db_len: u64,
+    db_mtime_nanos: u128,
+    wal_len: u64,
+    wal_mtime_nanos: u128,
+}
+
+#[derive(Debug, Clone)]
+struct CachedStarCount {
+    stamp: DbFileStamp,
+    star_count: i64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedFingerprint {
+    stamp: DbFileStamp,
+    name: String,
+    update_time: i64,
+    thumbnail_count: i64,
+    edited_count: i64,
+    fingerprint: String,
+}
+
+static STAR_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedStarCount>>> = OnceLock::new();
+static FP_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedFingerprint>>> = OnceLock::new();
+
+fn file_stamp_pair(path: &Path) -> (u64, u128) {
+    match fs::metadata(path) {
+        Ok(meta) => {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (meta.len(), mtime)
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+fn db_file_stamp(project_db: &Path) -> DbFileStamp {
+    let (db_len, db_mtime_nanos) = file_stamp_pair(project_db);
+    let mut wal_os = project_db.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let (wal_len, wal_mtime_nanos) = file_stamp_pair(Path::new(&wal_os));
+    DbFileStamp {
+        db_len,
+        db_mtime_nanos,
+        wal_len,
+        wal_mtime_nanos,
+    }
+}
 
 pub const CONFLICT_TABLES: [(&str, &str); 8] = [
     ("project", "id"),
@@ -226,7 +286,6 @@ pub fn discover_accounts(data_dir: &Path) -> Vec<String> {
 
 pub fn read_project_db_stats(project_db: &Path) -> Result<ProjectDbStats> {
     let conn = open_readonly(project_db)?;
-    quick_check(&conn)?;
     let tables = existing_tables(&conn)?;
 
     let thumbnails = if tables.contains("thumbnail") {
@@ -318,9 +377,7 @@ pub fn list_local_projects(data_dir: &Path) -> Result<Vec<LocalProjectEntry>> {
                 let project_db = project_dir.join("project.db");
                 let has_project_db = project_db.is_file();
                 let star_count = if has_project_db {
-                    read_project_db_stats(&project_db)
-                        .map(|s| s.starred)
-                        .unwrap_or(0)
+                    cached_project_star_count(&project_db)
                 } else {
                     0
                 };
@@ -464,10 +521,72 @@ pub fn extract_distinct_path_fields(
     Ok(out)
 }
 
+fn cached_project_star_count(project_db: &Path) -> i64 {
+    let stamp = db_file_stamp(project_db);
+    let cache = STAR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(project_db) {
+            if hit.stamp == stamp {
+                return hit.star_count;
+            }
+        }
+    }
+    let star_count = (|| -> Result<i64> {
+        let conn = open_readonly(project_db)?;
+        let tables = existing_tables(&conn)?;
+        if !tables.contains("thumbnail") {
+            return Ok(0);
+        }
+        let cols = table_columns(&conn, "thumbnail")?;
+        if cols.iter().any(|c| c == "starLevel") {
+            Ok(conn.query_row(
+                "SELECT count(*) FROM thumbnail WHERE starLevel > 0",
+                [],
+                |r| r.get(0),
+            )?)
+        } else {
+            Ok(0)
+        }
+    })()
+    .unwrap_or(0);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(
+            project_db.to_path_buf(),
+            CachedStarCount { stamp, star_count },
+        );
+    }
+    star_count
+}
+
 /// Compute a stable content fingerprint of a local project (project.db tables & active opt_record files)
 /// independent of OS-specific absolute prefixes so Win/Mac comparisons are deterministic.
+/// Uses a `(project.db + wal mtime/size, index metadata)` cache so unchanged projects avoid SQLite reads.
 pub fn compute_project_fingerprint(entry: &LocalProjectEntry) -> Result<String> {
     use sha2::{Digest, Sha256};
+
+    let pdb = entry.project_dir.join("project.db");
+    let stamp = if pdb.is_file() {
+        Some(db_file_stamp(&pdb))
+    } else {
+        None
+    };
+
+    if let Some(ref st) = stamp {
+        let cache = FP_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some(hit) = guard.get(&pdb) {
+                if hit.stamp == *st
+                    && hit.name == entry.name
+                    && hit.update_time == entry.update_time
+                    && hit.thumbnail_count == entry.thumbnail_count
+                    && hit.edited_count == entry.edited_count
+                {
+                    return Ok(hit.fingerprint.clone());
+                }
+            }
+        }
+    }
+
     let mut hasher = Sha256::new();
     hasher.update(entry.project_id.to_le_bytes());
     hasher.update(entry.name.as_bytes());
@@ -475,7 +594,6 @@ pub fn compute_project_fingerprint(entry: &LocalProjectEntry) -> Result<String> 
     hasher.update(entry.thumbnail_count.to_le_bytes());
     hasher.update(entry.edited_count.to_le_bytes());
 
-    let pdb = entry.project_dir.join("project.db");
     if pdb.is_file() {
         let conn = open_readonly(&pdb)?;
         let tables = existing_tables(&conn)?;
@@ -539,5 +657,22 @@ pub fn compute_project_fingerprint(entry: &LocalProjectEntry) -> Result<String> 
         }
     }
 
-    Ok(format!("{:x}", hasher.finalize()))
+    let fp = format!("{:x}", hasher.finalize());
+    if let Some(st) = stamp {
+        let cache = FP_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(
+                pdb,
+                CachedFingerprint {
+                    stamp: st,
+                    name: entry.name.clone(),
+                    update_time: entry.update_time,
+                    thumbnail_count: entry.thumbnail_count,
+                    edited_count: entry.edited_count,
+                    fingerprint: fp.clone(),
+                },
+            );
+        }
+    }
+    Ok(fp)
 }
