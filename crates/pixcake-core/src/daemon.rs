@@ -2,8 +2,8 @@ use crate::config::{
     load_hub_config, load_local_config, HubConfig, LocalConfig, RuntimePaths, SyncPolicy,
 };
 use crate::hub::{
-    load_local_sync_state, pull_project_from_hub, push_project_to_hub, scan_projects, SyncStatus,
-    SyncedProjectView,
+    heal_synced_markers, load_local_sync_state, pull_project_from_hub, push_project_to_hub,
+    scan_projects, SyncStatus, SyncedProjectView,
 };
 use crate::paths::{extract_unmapped_prefixes_from_error, is_prefix_mapped, TargetOs};
 use crate::process::is_pixcake_running;
@@ -613,6 +613,14 @@ impl SyncEngineService {
         }
 
         *self.sync_state.lock().unwrap_or_else(|e| e.into_inner()) = "syncing".into();
+        if let Ok(healed) = heal_synced_markers(&self.paths, &local_cfg) {
+            if healed > 0 {
+                self.log(
+                    "info",
+                    format!("已为 {healed} 个内容一致的项目自动补建本地同步基线"),
+                );
+            }
+        }
         let local_state = load_local_sync_state(&self.paths);
         let projects = scan_projects(&local_cfg, &hub_cfg, &local_state, running)?;
         let mut any_imported = false;
@@ -658,8 +666,17 @@ impl SyncEngineService {
                         self.log(
                             "warn",
                             format!(
-                                "项目「{}」({}) 存在双端冲突，已跳过自动同步",
-                                proj.name, proj.project_id
+                                "项目「{}」({}) 存在双端冲突（{}）| 本机：{}张/已修{}/标星{} vs 对端({})：{}张/已修{}/标星{}",
+                                proj.name,
+                                proj.project_id,
+                                proj.status_detail,
+                                proj.thumbnail_count,
+                                proj.edited_count,
+                                proj.star_count,
+                                proj.remote_source_os.as_deref().unwrap_or("对端"),
+                                proj.remote_thumbnail_count,
+                                proj.remote_edited_count,
+                                proj.remote_star_count,
                             ),
                         );
                     }

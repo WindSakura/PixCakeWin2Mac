@@ -11,11 +11,16 @@ use pixcake_core::hub::{
 use pixcake_core::paths::{normalize_mac_path, normalize_windows_path};
 use pixcake_core::snapshot::rollback_import;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
+
+static COVER_THUMB_CACHE: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
 
 pub struct AppState {
     pub service: Arc<SyncEngineService>,
@@ -786,46 +791,117 @@ pub async fn restore_project_revision(
     .map_err(|e| e.to_string())?
 }
 
-/// Load a project's album cover thumbnail as raw binary bytes (only within PixCake data/workspace/hub roots).
-#[tauri::command]
-pub fn load_project_cover(
-    state: State<'_, AppState>,
-    path: String,
-) -> Result<tauri::ipc::Response, String> {
-    let raw = Path::new(&path);
-    if !raw.is_file() {
-        return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
+static ALLOWED_COVER_ROOTS_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<((String, String, Option<String>), Vec<PathBuf>)>>,
+> = std::sync::OnceLock::new();
+
+fn cached_allowed_cover_roots(service: &SyncEngineService) -> Result<Vec<PathBuf>, String> {
+    let (local, _) = service.load_configs().map_err(|e| e.to_string())?;
+    let key = (
+        local.pixcake_data_dir.clone(),
+        local.sync_hub_dir.clone(),
+        local.pixcake_workspace_dir.clone(),
+    );
+    let cache = ALLOWED_COVER_ROOTS_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_key, roots)) = guard.as_ref() {
+            if *cached_key == key {
+                return Ok(roots.clone());
+            }
+        }
     }
-    let ext_ok = raw
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "webp"))
-        .unwrap_or(false);
-    if !ext_ok {
-        return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
-    }
-    let (local, _) = state.service.load_configs().map_err(|e| e.to_string())?;
-    let canon = fs::canonicalize(raw).map_err(|e| e.to_string())?;
-    let mut allowed_roots = vec![
+    let mut raw_roots = vec![
         PathBuf::from(&local.pixcake_data_dir),
         PathBuf::from(&local.sync_hub_dir),
     ];
-    if let Some(ws) = local.pixcake_workspace_dir.as_deref().filter(|s| !s.trim().is_empty()) {
-        allowed_roots.push(PathBuf::from(ws));
+    if let Some(ws) = local
+        .pixcake_workspace_dir
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        raw_roots.push(PathBuf::from(ws));
     }
-    let allowed = allowed_roots
+    let roots: Vec<PathBuf> = raw_roots
         .into_iter()
         .filter_map(|r| fs::canonicalize(r).ok())
-        .any(|root| canon.starts_with(&root));
-    if !allowed {
-        return Err("封面路径超出允许的目录范围".into());
+        .collect();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((key, roots.clone()));
     }
-    let meta = fs::metadata(&canon).map_err(|e| e.to_string())?;
-    if meta.len() > 6 * 1024 * 1024 {
-        return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
-    }
-    let bytes = fs::read(&canon).map_err(|e| e.to_string())?;
-    Ok(tauri::ipc::Response::new(bytes))
+    Ok(roots)
+}
+
+/// Load a project's album cover thumbnail asynchronously as raw binary bytes
+/// (restricted to PixCake data/workspace/hub roots, running disk I/O off the main thread).
+#[tauri::command]
+pub async fn load_project_cover(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<tauri::ipc::Response, String> {
+    let service = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let raw = Path::new(&path);
+        if !raw.is_file() {
+            return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
+        }
+        let ext_ok = raw
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| matches!(s.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "webp"))
+            .unwrap_or(false);
+        if !ext_ok {
+            return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
+        }
+        let allowed_roots = cached_allowed_cover_roots(&service)?;
+        let canon = fs::canonicalize(raw).map_err(|e| e.to_string())?;
+        if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+            return Err("封面路径超出允许的目录范围".into());
+        }
+        let meta = fs::metadata(&canon).map_err(|e| e.to_string())?;
+        if meta.len() > 8 * 1024 * 1024 {
+            return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let cache_key = format!("{}|{}|{}", canon.display(), meta.len(), mtime);
+        let cache = COVER_THUMB_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(hit) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+            .cloned()
+        {
+            return Ok(tauri::ipc::Response::new(hit));
+        }
+
+        let raw_bytes = fs::read(&canon).map_err(|e| e.to_string())?;
+        let compact_bytes = match image::load_from_memory(&raw_bytes) {
+            Ok(img) => {
+                let thumb = img.resize_to_fill(96, 96, image::imageops::FilterType::Triangle);
+                let mut out = Cursor::new(Vec::with_capacity(4096));
+                let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80);
+                if enc.encode_image(&thumb.to_rgb8()).is_ok() {
+                    out.into_inner()
+                } else {
+                    raw_bytes
+                }
+            }
+            Err(_) => raw_bytes,
+        };
+
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(cache_key, compact_bytes.clone());
+        Ok(tauri::ipc::Response::new(compact_bytes))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Open a local folder (or file's parent folder) in Finder (macOS) / Explorer (Windows).

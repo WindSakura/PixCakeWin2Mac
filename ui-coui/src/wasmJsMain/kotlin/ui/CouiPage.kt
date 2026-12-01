@@ -75,12 +75,17 @@ class CouiPageContentScope(
     val contentPadding: PaddingValues,
     val scrollBehavior: ScrollBehavior,
     val backdrop: LayerBackdrop?,
+    val attachTopBarScroll: Boolean,
 )
 
 fun Modifier.couiPageScroll(scope: CouiPageContentScope): Modifier = this
-    .scrollEndHaptic()
-    .overScrollVertical()
-    .nestedScroll(scope.scrollBehavior.nestedScrollConnection)
+    .then(
+        if (scope.attachTopBarScroll) {
+            Modifier.nestedScroll(scope.scrollBehavior.nestedScrollConnection)
+        } else {
+            Modifier
+        },
+    )
     .fillMaxHeight()
 
 @Composable
@@ -107,18 +112,21 @@ fun CouiPageScaffold(
     bottomBar: @Composable () -> Unit = {},
     content: @Composable (CouiPageContentScope) -> Unit,
 ) {
-    val backdrop = rememberPageBackdrop()
+    // Reuse outer shell backdrop (if any) instead of nesting a second full-screen
+    // offscreen GraphicsLayer FBO + TopAppBarGlow blur shader on every scroll frame.
+    val inheritedBackdrop = LocalPageBackdrop.current
     val scrollBehavior = COUIScrollBehavior()
-    val materialBackdrop = rememberMaterialBackdropProvider(backdrop)
-    val popupBlur = rememberPopupMaterialBlur(backdrop)
+    val materialBackdrop = rememberMaterialBackdropProvider(inheritedBackdrop)
+    val popupBlur = rememberPopupMaterialBlur(inheritedBackdrop)
     val hostBottom = LocalHostBottomPadding.current
+    val attachTopBarScroll = topBarStyle != CouiTopBarStyle.Small && !(wide && topBarStyle == CouiTopBarStyle.Large)
     Scaffold(
         modifier = modifier,
         topBar = {
             CouiPageTopBar(
                 title = title,
                 scrollBehavior = scrollBehavior,
-                backdrop = backdrop,
+                backdrop = null,
                 subtitle = subtitle,
                 onBack = onBack,
                 navigationIcon = navigationIcon,
@@ -129,7 +137,7 @@ fun CouiPageScaffold(
         },
         bottomBar = {
             CompositionLocalProvider(
-                LocalPageBackdrop provides backdrop,
+                LocalPageBackdrop provides inheritedBackdrop,
                 LocalMaterialBackdrop provides materialBackdrop,
             ) { bottomBar() }
         },
@@ -139,12 +147,12 @@ fun CouiPageScaffold(
         val padding = remember(innerPadding, navBottom, hostBottom) {
             PageContentPadding(innerPadding, max(navBottom, hostBottom))
         }
-        val scope = remember(padding, scrollBehavior, backdrop) {
-            CouiPageContentScope(padding, scrollBehavior, backdrop)
+        val scope = remember(padding, scrollBehavior, inheritedBackdrop, attachTopBarScroll) {
+            CouiPageContentScope(padding, scrollBehavior, inheritedBackdrop, attachTopBarScroll)
         }
-        Box(Modifier.fillMaxSize().then(if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier)) {
+        Box(Modifier.fillMaxSize()) {
             CompositionLocalProvider(
-                LocalPageBackdrop provides backdrop,
+                LocalPageBackdrop provides inheritedBackdrop,
                 LocalPopupMaterialBlur provides popupBlur,
             ) {
                 content(scope)

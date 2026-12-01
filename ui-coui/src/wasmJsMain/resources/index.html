@@ -69,10 +69,53 @@
       },
       _fontBytes: null,
       _binaryBuffers: new Map(),
+      _coverThumbCache: new Map(),
+      _coverCanvas: null,
       _nextBufferId: 1,
       _syncProgressListeners: new Map(),
       _shortcutListeners: new Map(),
       _nextListenerId: 1,
+      async _downscaleCoverBytes(u8) {
+        if (!u8 || u8.byteLength <= 16384 || typeof createImageBitmap !== 'function') {
+          return u8;
+        }
+        try {
+          const blob = new Blob([u8]);
+          const bmp = await createImageBitmap(blob);
+          try {
+            const w = bmp.width || 0;
+            const h = bmp.height || 0;
+            if (w <= 128 && h <= 128) return u8;
+            const target = 112;
+            const side = Math.min(w, h);
+            const sx = Math.floor((w - side) / 2);
+            const sy = Math.floor((h - side) / 2);
+            let canvas = this._coverCanvas;
+            if (!canvas) {
+              canvas = document.createElement('canvas');
+              canvas.width = target;
+              canvas.height = target;
+              this._coverCanvas = canvas;
+            }
+            const ctx = canvas.getContext('2d', { alpha: false });
+            if (!ctx) return u8;
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'medium';
+            ctx.drawImage(bmp, sx, sy, side, side, 0, 0, target, target);
+            const outBlob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.82));
+            if (!outBlob) return u8;
+            const outBuf = await outBlob.arrayBuffer();
+            if (outBuf && outBuf.byteLength > 0 && outBuf.byteLength < u8.byteLength) {
+              return new Uint8Array(outBuf);
+            }
+            return u8;
+          } finally {
+            if (typeof bmp.close === 'function') bmp.close();
+          }
+        } catch (_) {
+          return u8;
+        }
+      },
       async prepareOppoSansBytes() {
         this._fontBytes = null;
         try {
@@ -137,14 +180,24 @@
       async prepareCoverBytes(path) {
         if (!this.hasTauri() || !path) return '0:0';
         try {
-          const res = await window.__TAURI_INTERNALS__.invoke('load_project_cover', { path });
-          let u8 = null;
-          if (res instanceof ArrayBuffer && res.byteLength > 0) {
-            u8 = new Uint8Array(res);
-          } else if (ArrayBuffer.isView(res) && res.byteLength > 0) {
-            u8 = new Uint8Array(res.buffer, res.byteOffset, res.byteLength);
-          } else if (Array.isArray(res) && res.length > 0) {
-            u8 = new Uint8Array(res);
+          let u8 = this._coverThumbCache.get(path) || null;
+          if (!u8) {
+            const res = await window.__TAURI_INTERNALS__.invoke('load_project_cover', { path });
+            let raw = null;
+            if (res instanceof ArrayBuffer && res.byteLength > 0) {
+              raw = new Uint8Array(res);
+            } else if (ArrayBuffer.isView(res) && res.byteLength > 0) {
+              raw = new Uint8Array(res.buffer, res.byteOffset, res.byteLength);
+            } else if (Array.isArray(res) && res.length > 0) {
+              raw = new Uint8Array(res);
+            }
+            if (!raw || raw.byteLength === 0) return '0:0';
+            u8 = await this._downscaleCoverBytes(raw);
+            if (this._coverThumbCache.size >= 240) {
+              const firstKey = this._coverThumbCache.keys().next().value;
+              if (firstKey !== undefined) this._coverThumbCache.delete(firstKey);
+            }
+            this._coverThumbCache.set(path, u8);
           }
           if (!u8 || u8.byteLength === 0) return '0:0';
           const id = this._nextBufferId++;

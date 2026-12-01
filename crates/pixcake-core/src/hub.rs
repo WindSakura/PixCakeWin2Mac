@@ -396,8 +396,21 @@ pub fn scan_projects(
                 }
 
                 let local_fp = compute_project_fingerprint(l).unwrap_or_default();
+                let is_known_ancestor = r.history.iter().any(|h| h.content_fingerprint == local_fp);
                 let (status, detail) = if local_fp == r.content_fingerprint {
                     (SyncStatus::Synced, "双端内容完全一致".to_string())
+                } else if is_known_ancestor {
+                    if pixcake_running {
+                        (
+                            SyncStatus::PendingApply,
+                            format!("对端（{}）有新版本，等待像素蛋糕退出后自动应用", r.source_os),
+                        )
+                    } else {
+                        (
+                            SyncStatus::RemoteAhead,
+                            format!("对端（{}）有新版本（本机为历史基线），可安全快进更新", r.source_os),
+                        )
+                    }
                 } else if let Some(m) = marker {
                     let local_changed = local_fp != m.last_synced_fingerprint;
                     let remote_changed = r.rev_id != m.last_synced_rev;
@@ -765,9 +778,14 @@ pub fn pull_project_from_hub(
         }
         if !force {
             let marker = local_state.projects.get(&key);
-            let local_unchanged = marker
-                .map(|m| m.last_synced_fingerprint == local_fp)
-                .unwrap_or(false);
+            let is_known_ancestor = head
+                .history
+                .iter()
+                .any(|h| h.content_fingerprint == local_fp);
+            let local_unchanged = is_known_ancestor
+                || marker
+                    .map(|m| m.last_synced_fingerprint == local_fp)
+                    .unwrap_or(false);
             if !local_unchanged {
                 return Err(anyhow!(
                     "拉取被拦截：本机项目 {project_id} 有未同步修改，存在冲突；请在界面选择“采用对端”或“保留本机”。"
@@ -1142,4 +1160,68 @@ pub fn restore_project_revision(
     );
     save_local_sync_state(paths, &local_state)?;
     Ok(outcome)
+}
+
+/// Auto-heal missing or outdated local baseline markers for projects whose local content
+/// fingerprint already matches the remote Sync Hub HEAD (e.g. after switching between portable
+/// and installed standard mode). Prevents spurious "no common baseline" conflicts on future edits.
+pub fn heal_synced_markers(paths: &RuntimePaths, local_cfg: &LocalConfig) -> Result<usize> {
+    let data_dir = Path::new(&local_cfg.pixcake_data_dir);
+    let hub_dir = Path::new(&local_cfg.sync_hub_dir);
+    let local_list = list_local_projects(data_dir).unwrap_or_default();
+    let hub_heads = load_hub_heads(hub_dir);
+    if local_list.is_empty() || hub_heads.is_empty() {
+        return Ok(0);
+    }
+
+    let mut remote_map: HashMap<String, HubProjectHead> = HashMap::new();
+    for head in hub_heads {
+        remote_map.insert(state_key(&head.account, head.project_id), head);
+    }
+
+    let mut local_state = load_local_sync_state(paths);
+    let mut healed = 0usize;
+    let now = chrono::Utc::now().to_rfc3339();
+
+    for l in &local_list {
+        if !l.has_project_db {
+            continue;
+        }
+        let key = state_key(&l.account, l.project_id);
+        let Some(r) = remote_map.get(&key) else {
+            continue;
+        };
+        let already_matches = local_state
+            .projects
+            .get(&key)
+            .map(|m| {
+                m.last_synced_rev == r.rev_id
+                    && m.last_synced_fingerprint == r.content_fingerprint
+            })
+            .unwrap_or(false);
+        if already_matches {
+            continue;
+        }
+        let Ok(local_fp) = compute_project_fingerprint(l) else {
+            continue;
+        };
+        if local_fp == r.content_fingerprint {
+            local_state.projects.insert(
+                key,
+                ProjectSyncMarker {
+                    project_id: l.project_id,
+                    account: l.account.clone(),
+                    last_synced_rev: r.rev_id.clone(),
+                    last_synced_fingerprint: local_fp,
+                    last_synced_utc: now.clone(),
+                },
+            );
+            healed += 1;
+        }
+    }
+
+    if healed > 0 {
+        save_local_sync_state(paths, &local_state)?;
+    }
+    Ok(healed)
 }

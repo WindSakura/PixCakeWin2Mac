@@ -80,7 +80,7 @@ fun panelBlur(style: (isDark: Boolean) -> MaterialBlurStyle): PanelBlur? {
 }
 
 private fun MaterialBackdropSpec.toViewBlurStyle(): ViewBlurStyle = ViewBlurStyle(
-    blurRadiusPx = blurRadiusPx,
+    blurRadiusPx = blurRadiusPx.coerceAtMost(10f),
     layer1 = layer1,
     mode1 = mode1,
     layer2 = layer2,

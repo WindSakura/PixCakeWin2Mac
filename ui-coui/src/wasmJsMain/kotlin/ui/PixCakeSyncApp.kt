@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
@@ -37,6 +38,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -118,6 +121,7 @@ import io.github.suqi8.coui.kmp.theme.TextStyles
 import io.github.suqi8.coui.kmp.theme.ThemeController
 import io.github.suqi8.coui.kmp.theme.defaultTextStyles
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import model.BackupSummary
 import model.DaemonStatusSnapshot
@@ -304,12 +308,18 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
         }
     }
 
+    val projectsListState = rememberLazyListState()
+
     LaunchedEffect(Unit) {
         refreshAll()
         while (true) {
-            delay(6000)
-            if (!busy) {
-                TauriBridge.getStatus().onSuccess { status = it }
+            delay(8000)
+            if (!busy && !projectsListState.isScrollInProgress) {
+                TauriBridge.getStatus().onSuccess { next ->
+                    if (next != status) {
+                        status = next
+                    }
+                }
             }
         }
     }
@@ -510,6 +520,7 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                 selectedKeys = selectedKeys,
                                 searchFocusTick = searchFocusTick,
                                 escapeTick = escapeTick,
+                                listState = projectsListState,
                                 onEnterSelection = { initialKey ->
                                     selectionMode = true
                                     selectedKeys = if (initialKey != null) setOf(initialKey) else emptySet()
@@ -724,8 +735,22 @@ private fun formatOsLabel(os: String): String = when (os.lowercase()) {
     else -> os
 }
 
+private val PENDING_STATUSES = setOf("local_ahead", "remote_ahead", "local_only", "remote_only", "pending_apply")
+private val ACTIONABLE_SYNC_STATUSES = setOf("local_ahead", "remote_ahead", "remote_only")
+private val PRIORITY_MID_STATUSES = setOf("local_ahead", "remote_ahead", "remote_only", "pending_apply")
+private val ACTIONABLE_CARD_STATUSES = setOf(
+    "conflict",
+    "local_ahead",
+    "remote_ahead",
+    "remote_only",
+    "pending_apply",
+    "missing_local_db",
+)
+
 private val coverBitmapCache = LinkedHashMap<String, ImageBitmap>()
 private val coverFailedPaths = HashSet<String>()
+private var activeCoverLoads = 0
+private const val MAX_CONCURRENT_COVER_LOADS = 3
 
 private fun formatBytes(bytes: Long): String {
     if (bytes <= 0L) return "0 B"
@@ -759,6 +784,7 @@ private fun ProjectCoverThumb(
     name: String,
     projectId: Long,
     size: Dp,
+    isScrolling: () -> Boolean = { false },
 ) {
     val colors = COUITheme.colorScheme
     var bitmap by remember(coverPath) { mutableStateOf(coverPath?.let { coverBitmapCache[it] }) }
@@ -767,29 +793,55 @@ private fun ProjectCoverThumb(
         if (coverPath.isNullOrBlank() || bitmap != null || coverPath in coverFailedPaths) {
             return@LaunchedEffect
         }
-        val bytes = TauriBridge.loadProjectCoverBytes(coverPath)
-        val decoded = if (bytes != null && bytes.isNotEmpty()) {
-            runCatching { SkiaImage.makeFromEncoded(bytes).toComposeImageBitmap() }.getOrNull()
-        } else {
-            null
+        // Pause all cover IPC & decode while actively scrolling so scroll frames stay locked at 60fps.
+        if (isScrolling()) {
+            snapshotFlow { isScrolling() }.first { !it }
+            delay(32)
         }
-        if (decoded != null) {
-            if (coverBitmapCache.size >= 120) {
-                val oldest = coverBitmapCache.keys.firstOrNull()
-                if (oldest != null) coverBitmapCache.remove(oldest)
+        coverBitmapCache[coverPath]?.let {
+            bitmap = it
+            return@LaunchedEffect
+        }
+        while (activeCoverLoads >= MAX_CONCURRENT_COVER_LOADS) {
+            delay(16)
+        }
+        if (isScrolling()) {
+            snapshotFlow { isScrolling() }.first { !it }
+        }
+        activeCoverLoads += 1
+        try {
+            val bytes = TauriBridge.loadProjectCoverBytes(coverPath)
+            if (isScrolling()) {
+                snapshotFlow { isScrolling() }.first { !it }
             }
-            coverBitmapCache[coverPath] = decoded
-            bitmap = decoded
-        } else {
-            coverFailedPaths.add(coverPath)
+            withFrameNanos {}
+            val decoded = if (bytes != null && bytes.isNotEmpty()) {
+                runCatching { SkiaImage.makeFromEncoded(bytes).toComposeImageBitmap() }.getOrNull()
+            } else {
+                null
+            }
+            if (decoded != null) {
+                if (coverBitmapCache.size >= 240) {
+                    val oldest = coverBitmapCache.keys.firstOrNull()
+                    if (oldest != null) coverBitmapCache.remove(oldest)
+                }
+                coverBitmapCache[coverPath] = decoded
+                bitmap = decoded
+            } else {
+                coverFailedPaths.add(coverPath)
+            }
+        } finally {
+            activeCoverLoads = (activeCoverLoads - 1).coerceAtLeast(0)
         }
     }
 
-    val tint = when (abs(name.hashCode() + projectId.hashCode()) % 3) {
+    val tintIndex = remember(projectId, name) { abs(name.hashCode() + projectId.hashCode()) % 3 }
+    val tint = when (tintIndex) {
         0 -> colors.primary
         1 -> colors.success
         else -> colors.orange
     }
+    val fallbackText = remember(projectId, name) { coverFallbackLabel(name, projectId) }
     val corner = if (size <= 40.dp) 10.dp else 12.dp
 
     Box(
@@ -809,7 +861,7 @@ private fun ProjectCoverThumb(
             )
         } else {
             Text(
-                text = coverFallbackLabel(name, projectId),
+                text = fallbackText,
                 style = if (size <= 40.dp) COUITheme.textStyles.bodyXS else COUITheme.textStyles.bodyS,
                 fontWeight = FontWeight.SemiBold,
                 color = tint,
@@ -939,6 +991,7 @@ private fun ProjectsPage(
     selectedKeys: Set<String>,
     searchFocusTick: Int,
     escapeTick: Int,
+    listState: androidx.compose.foundation.lazy.LazyListState,
     onEnterSelection: (String?) -> Unit,
     onExitSelection: () -> Unit,
     onToggleSelect: (String) -> Unit,
@@ -991,15 +1044,13 @@ private fun ProjectsPage(
         }
     }
 
-    val pendingStatuses = setOf("local_ahead", "remote_ahead", "local_only", "remote_only", "pending_apply")
-    val actionableSyncStatuses = setOf("local_ahead", "remote_ahead", "remote_only")
     val pendingSyncCount = remember(status.projects) {
         status.projects.count {
-            it.autoSync && it.status in actionableSyncStatuses && it.lastError.isNullOrBlank()
+            it.autoSync && it.status in ACTIONABLE_SYNC_STATUSES && it.lastError.isNullOrBlank()
         }
     }
     val pendingCount = remember(status.projects) {
-        status.projects.count { it.status in pendingStatuses }
+        status.projects.count { it.status in PENDING_STATUSES }
     }
     val issuesCount = remember(status.projects) {
         status.projects.count {
@@ -1015,7 +1066,7 @@ private fun ProjectsPage(
         val matched = status.projects.filter { proj ->
             val matchesFilter = when (activeFilter) {
                 ProjectFilter.All -> true
-                ProjectFilter.Pending -> proj.status in pendingStatuses
+                ProjectFilter.Pending -> proj.status in PENDING_STATUSES
                 ProjectFilter.Issues -> proj.status == "conflict" || proj.status == "missing_local_db" || !proj.lastError.isNullOrBlank()
                 ProjectFilter.Synced -> proj.status == "synced"
             }
@@ -1030,7 +1081,7 @@ private fun ProjectsPage(
                     when {
                         p.status == "conflict" -> 0
                         !p.lastError.isNullOrBlank() || p.status == "missing_local_db" -> 1
-                        p.status in setOf("local_ahead", "remote_ahead", "remote_only", "pending_apply") -> 2
+                        p.status in PRIORITY_MID_STATUSES -> 2
                         p.status == "local_only" -> 3
                         else -> 4
                     }
@@ -1045,6 +1096,8 @@ private fun ProjectsPage(
     }
     val allVisibleSelected = visibleKeys.isNotEmpty() && visibleKeys.all { it in selectedKeys }
 
+    val isListScrolling = remember(listState) { { listState.isScrollInProgress } }
+
     CouiPage(
         title = if (selectionMode) {
             if (selectedKeys.isEmpty()) "选择项目" else "已选 ${selectedKeys.size} 项"
@@ -1052,6 +1105,7 @@ private fun ProjectsPage(
             "PixCake Sync"
         },
         topBarStyle = CouiTopBarStyle.Small,
+        listState = listState,
         navigationIcon = if (selectionMode) {
             {
                 IconButton(onClick = onExitSelection) {
@@ -1599,6 +1653,16 @@ private fun ProjectsPage(
             items(
                 count = filteredProjects.size,
                 key = { "${filteredProjects[it].account}_${filteredProjects[it].projectId}" },
+                contentType = { idx ->
+                    val p = filteredProjects[idx]
+                    val actionable = p.status in ACTIONABLE_CARD_STATUSES || !p.lastError.isNullOrBlank()
+                    when {
+                        selectionMode -> "select"
+                        actionable -> "actionable"
+                        compactMode -> "compact"
+                        else -> "normal"
+                    }
+                },
             ) { idx ->
                 val proj = filteredProjects[idx]
                 val key = projectSelectionKey(proj)
@@ -1609,6 +1673,7 @@ private fun ProjectsPage(
                     compactMode = compactMode,
                     selectionMode = selectionMode,
                     selected = key in selectedKeys,
+                    isScrolling = isListScrolling,
                     onToggleSelect = { onToggleSelect(key) },
                     onLongPressSelect = { onEnterSelection(key) },
                     onOpenDetail = { detailTarget = proj },
@@ -2063,6 +2128,7 @@ private fun ProjectCard(
     compactMode: Boolean,
     selectionMode: Boolean,
     selected: Boolean,
+    isScrolling: () -> Boolean,
     onToggleSelect: () -> Unit,
     onLongPressSelect: () -> Unit,
     onOpenDetail: () -> Unit,
@@ -2085,14 +2151,10 @@ private fun ProjectCard(
         else -> Triple("库缺失", colors.error.copy(alpha = 0.14f), colors.error)
     }
 
-    val isActionable = proj.status in setOf(
-        "conflict",
-        "local_ahead",
-        "remote_ahead",
-        "remote_only",
-        "pending_apply",
-        "missing_local_db",
-    ) || !proj.lastError.isNullOrBlank()
+    val isActionable = proj.status in ACTIONABLE_CARD_STATUSES || !proj.lastError.isNullOrBlank()
+    val subtitleText = remember(proj.projectId, proj.thumbnailCount, proj.editedCount, proj.starCount) {
+        "${proj.thumbnailCount} 张 · 已修 ${proj.editedCount} · 标星 ${proj.starCount} · ID ${proj.projectId}"
+    }
 
     val cardBg = if (selectionMode && selected) {
         lerp(colors.cardBackground, colors.primary, 0.08f)
@@ -2127,14 +2189,12 @@ private fun ProjectCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                AnimatedVisibility(visible = selectionMode) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(
-                            state = if (selected) ToggleableState.On else ToggleableState.Off,
-                            onClick = null,
-                        )
-                        Spacer(Modifier.width(10.dp))
-                    }
+                if (selectionMode) {
+                    Checkbox(
+                        state = if (selected) ToggleableState.On else ToggleableState.Off,
+                        onClick = null,
+                    )
+                    Spacer(Modifier.width(10.dp))
                 }
 
                 ProjectCoverThumb(
@@ -2142,6 +2202,7 @@ private fun ProjectCard(
                     name = proj.name,
                     projectId = proj.projectId,
                     size = if (compactMode) 34.dp else 46.dp,
+                    isScrolling = isScrolling,
                 )
                 Spacer(Modifier.width(if (compactMode) 10.dp else 12.dp))
 
@@ -2187,7 +2248,7 @@ private fun ProjectCard(
                     }
                     Spacer(Modifier.height(if (compactMode) 2.dp else 3.dp))
                     Text(
-                        text = "${proj.thumbnailCount} 张 · 已修 ${proj.editedCount} · 标星 ${proj.starCount} · ID ${proj.projectId}",
+                        text = subtitleText,
                         style = COUITheme.textStyles.bodyXS,
                         color = colors.labelSecondary,
                         maxLines = 1,

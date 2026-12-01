@@ -3,8 +3,9 @@ use pixcake_core::config::{
     PathMappingRule, ProjectSelectionMode,
 };
 use pixcake_core::hub::{
-    inspect_project_detail, load_local_sync_state, pull_project_from_hub, push_project_to_hub,
-    resolve_conflict, restore_project_revision, scan_projects, ConflictResolution, SyncStatus,
+    heal_synced_markers, inspect_project_detail, load_local_sync_state, pull_project_from_hub,
+    push_project_to_hub, resolve_conflict, restore_project_revision, scan_projects,
+    ConflictResolution, SyncStatus,
 };
 use pixcake_core::daemon::{SyncEngineService, SyncProgressEvent};
 use pixcake_core::paths::{
@@ -641,4 +642,37 @@ fn test_project_detail_cover_and_revision_restore() {
         .query_row("SELECT starLevel FROM thumbnail LIMIT 1", [], |r| r.get(0))
         .unwrap();
     assert_eq!(star, 2);
+
+    // Simulate switching from portable to standard mode (fresh empty local-state.json) while
+    // local copy is still at historical ancestor head1 and remote HEAD is at head2:
+    // scan_projects must classify as RemoteAhead (fast-forward), NOT Conflict!
+    let fresh_app = root.join("app_standard_fresh");
+    fs::create_dir_all(fresh_app.join("portable")).unwrap();
+    let fresh_paths = detect_runtime_paths(Some(&fresh_app));
+    save_local_config(&fresh_paths, &local_cfg).unwrap();
+    let empty_state = load_local_sync_state(&fresh_paths);
+    let views = scan_projects(&local_cfg, &hub_cfg, &empty_state, false).unwrap();
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].status, SyncStatus::RemoteAhead);
+
+    // Fast-forward pull without force should succeed cleanly because head1 is a known ancestor
+    let ff = pull_project_from_hub(
+        &fresh_paths,
+        &local_cfg,
+        &hub_cfg,
+        account,
+        pid,
+        false,
+        false,
+        true,
+    )
+    .unwrap();
+    assert!(ff.applied);
+
+    // Now clear local-state.json again while synced -> heal_synced_markers should auto-heal 1 marker
+    let _ = fs::remove_file(&fresh_paths.local_state_file);
+    let healed = heal_synced_markers(&fresh_paths, &local_cfg).unwrap();
+    assert_eq!(healed, 1);
+    let healed_state = load_local_sync_state(&fresh_paths);
+    assert!(healed_state.projects.contains_key(&format!("{account}:{pid}")));
 }
