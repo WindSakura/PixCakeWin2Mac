@@ -637,11 +637,13 @@ fn test_project_detail_cover_and_revision_restore() {
     )
     .unwrap();
     assert!(outcome.applied);
-    let conn = Connection::open(&proj_db).unwrap();
-    let star: i64 = conn
-        .query_row("SELECT starLevel FROM thumbnail LIMIT 1", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(star, 2);
+    {
+        let conn = Connection::open(&proj_db).unwrap();
+        let star: i64 = conn
+            .query_row("SELECT starLevel FROM thumbnail LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(star, 2);
+    }
 
     // Simulate switching from portable to standard mode (fresh empty local-state.json) while
     // local copy is still at historical ancestor head1 and remote HEAD is at head2:
