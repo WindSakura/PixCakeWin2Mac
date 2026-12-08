@@ -20,6 +20,7 @@ import model.FullConfigPayload
 import model.HubConfig
 import model.LocalConfig
 import model.MappingCheckResult
+import model.MountedVolumeInfo
 import model.ProjectDetailInfo
 import model.SyncProgressEvent
 import kotlin.js.Promise
@@ -355,6 +356,10 @@ object TauriBridge {
     suspend fun checkMappings(): Result<List<MappingCheckResult>> = call("check_mappings")
 
     suspend fun autoDetectDefaultMappings(): Result<FullConfigPayload> = call("auto_detect_mappings")
+
+    suspend fun listMountedVolumes(): Result<List<MountedVolumeInfo>> = call("list_mounted_volumes")
+
+    suspend fun hideMainWindow(): Result<Unit> = call<JsonElement>("hide_main_window").map { }
 
     suspend fun pickFolder(title: String? = null, defaultPath: String? = null): Result<String?> = call(
         "pick_folder",

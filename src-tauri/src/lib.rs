@@ -11,7 +11,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+#[cfg(target_os = "macos")]
+use tauri::menu::{PredefinedMenuItem, Submenu};
+#[cfg(not(target_os = "macos"))]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
+use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 use uuid::Uuid;
@@ -54,6 +58,17 @@ fn try_wake_existing_instance(lock_file: &Path, start_in_background: bool) -> bo
         }
     }
     false
+}
+
+fn show_main_window(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+    let _ = app.emit("window-visibility", true);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -166,11 +181,7 @@ pub fn run() {
                             let req = &buf[..n];
                             if req == expected_show.as_bytes() {
                                 let _ = s.write_all(ack.as_bytes());
-                                if let Some(win) = wake_handle.get_webview_window("main") {
-                                    let _ = win.show();
-                                    let _ = win.unminimize();
-                                    let _ = win.set_focus();
-                                }
+                                show_main_window(&wake_handle);
                             } else if req == expected_ping.as_bytes() {
                                 let _ = s.write_all(ack.as_bytes());
                             }
@@ -179,11 +190,58 @@ pub fn run() {
                 });
             }
 
+            // On macOS, install standard App + Edit menus so Cmd+C/V/X/A/Z and Cmd+Q work natively in WKWebView.
+            #[cfg(target_os = "macos")]
+            {
+                let app_sub = Submenu::with_items(
+                    app,
+                    "PixCake Sync",
+                    true,
+                    &[
+                        &PredefinedMenuItem::about(app, None, None)?,
+                        &PredefinedMenuItem::separator(app)?,
+                        &PredefinedMenuItem::hide(app, None)?,
+                        &PredefinedMenuItem::hide_others(app, None)?,
+                        &PredefinedMenuItem::show_all(app, None)?,
+                        &PredefinedMenuItem::separator(app)?,
+                        &PredefinedMenuItem::quit(app, None)?,
+                    ],
+                )?;
+                let edit_sub = Submenu::with_items(
+                    app,
+                    "编辑",
+                    true,
+                    &[
+                        &PredefinedMenuItem::undo(app, None)?,
+                        &PredefinedMenuItem::redo(app, None)?,
+                        &PredefinedMenuItem::separator(app)?,
+                        &PredefinedMenuItem::cut(app, None)?,
+                        &PredefinedMenuItem::copy(app, None)?,
+                        &PredefinedMenuItem::paste(app, None)?,
+                        &PredefinedMenuItem::select_all(app, None)?,
+                    ],
+                )?;
+                let win_sub = Submenu::with_items(
+                    app,
+                    "窗口",
+                    true,
+                    &[
+                        &PredefinedMenuItem::minimize(app, None)?,
+                        &PredefinedMenuItem::close_window(app, None)?,
+                    ],
+                )?;
+                let app_menu = Menu::with_items(app, &[&app_sub, &edit_sub, &win_sub])?;
+                let _ = app.set_menu(app_menu);
+            }
+
             // If launched at login with --background, stay silently in the menu bar / system tray
             if start_in_background {
+                #[cfg(target_os = "macos")]
+                let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.hide();
                 }
+                let _ = app.handle().emit("window-visibility", false);
             }
 
             let show_i = MenuItem::with_id(app, "show", "打开 PixCake Sync", true, None::<&str>)?;
@@ -198,11 +256,7 @@ pub fn run() {
                 .tooltip("PixCake Sync — 双系统后台同步")
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
-                        }
+                        show_main_window(app);
                     }
                     "sync_now" => {
                         let svc = tray_service.clone();
@@ -231,25 +285,30 @@ pub fn run() {
                         app.exit(0);
                     }
                     _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
+                });
+
+            #[cfg(target_os = "macos")]
+            {
+                tray_builder = tray_builder
+                    .show_menu_on_left_click(true)
+                    .icon(tauri::include_image!("icons/tray-template.png"))
+                    .icon_as_template(true);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                tray_builder = tray_builder.on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
                         ..
                     } = event
                     {
-                        let app = tray.app_handle();
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
-                        }
+                        show_main_window(tray.app_handle());
                     }
                 });
-
-            if let Some(icon) = app.default_window_icon().cloned() {
-                tray_builder = tray_builder.icon(icon);
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    tray_builder = tray_builder.icon(icon);
+                }
             }
             tray_builder.build(app)?;
             Ok(())
@@ -261,6 +320,7 @@ pub fn run() {
                     .unwrap_or(true);
                 if keep_in_tray {
                     let _ = window.hide();
+                    let _ = window.app_handle().emit("window-visibility", false);
                     api.prevent_close();
                 }
             }
@@ -285,6 +345,8 @@ pub fn run() {
             commands::open_log_folder,
             commands::check_mappings,
             commands::auto_detect_mappings,
+            commands::list_mounted_volumes,
+            commands::hide_main_window,
             commands::pick_folder,
             commands::get_project_detail,
             commands::restore_project_revision,
@@ -307,10 +369,7 @@ pub fn run() {
         } = event
         {
             if !has_visible_windows {
-                if let Some(win) = app_handle.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
+                show_main_window(app_handle);
             }
         }
         #[cfg(not(target_os = "macos"))]

@@ -23,6 +23,16 @@
       position: fixed;
       inset: 0;
     }
+    #macDragBar {
+      position: fixed;
+      top: 0;
+      left: 78px;
+      right: 16px;
+      height: 28px;
+      z-index: 25;
+      display: none;
+      -webkit-app-region: drag;
+    }
     #splash {
       position: fixed;
       inset: 0;
@@ -265,17 +275,40 @@
       },
       listenVisibility(onVisible) {
         const id = this._nextListenerId++;
-        const handler = () => {
-          try { onVisible(!document.hidden); } catch (_) {}
+        const entry = { disposed: false, domHandler: null, tauriUnlisten: null };
+        const domHandler = () => {
+          if (!entry.disposed) {
+            try { onVisible(!document.hidden); } catch (_) {}
+          }
         };
-        document.addEventListener('visibilitychange', handler);
-        this._visibilityListeners.set(id, handler);
+        entry.domHandler = domHandler;
+        document.addEventListener('visibilitychange', domHandler);
+        if (window.__TAURI__ && window.__TAURI__.event && typeof window.__TAURI__.event.listen === 'function') {
+          window.__TAURI__.event.listen('window-visibility', (ev) => {
+            if (!entry.disposed && typeof ev.payload === 'boolean') {
+              try { onVisible(ev.payload); } catch (_) {}
+            }
+          }).then((fn) => {
+            if (entry.disposed) {
+              try { fn(); } catch (_) {}
+            } else {
+              entry.tauriUnlisten = fn;
+            }
+          }).catch(() => {});
+        }
+        this._visibilityListeners.set(id, entry);
         return id;
       },
       unlistenVisibility(id) {
-        const handler = this._visibilityListeners.get(id);
-        if (handler) {
-          document.removeEventListener('visibilitychange', handler);
+        const entry = this._visibilityListeners.get(id);
+        if (entry) {
+          entry.disposed = true;
+          if (entry.domHandler) {
+            document.removeEventListener('visibilitychange', entry.domHandler);
+          }
+          if (entry.tauriUnlisten) {
+            try { entry.tauriUnlisten(); } catch (_) {}
+          }
           this._visibilityListeners.delete(id);
         }
       },
@@ -290,6 +323,12 @@
           } else if (mod && key === 'r') {
             e.preventDefault();
             try { onAction('sync_now'); } catch (_) {}
+          } else if (mod && key === ',') {
+            e.preventDefault();
+            try { onAction('open_settings'); } catch (_) {}
+          } else if (mod && key === 'w') {
+            e.preventDefault();
+            try { onAction('hide_window'); } catch (_) {}
           } else if (key === 'escape') {
             try { onAction('escape'); } catch (_) {}
           }
@@ -317,7 +356,14 @@
     <div class="spinner"></div>
     <div style="font-size: 13px; opacity: 0.7;">PixCake Sync 正在启动…</div>
   </div>
+  <div id="macDragBar" data-tauri-drag-region></div>
   <div id="composeApp"></div>
+  <script>
+    if (/Mac|Darwin/i.test(navigator.platform || navigator.userAgent || '')) {
+      const dragBar = document.getElementById('macDragBar');
+      if (dragBar) dragBar.style.display = 'block';
+    }
+  </script>
   <script src="composeApp.js"></script>
 </body>
 </html>

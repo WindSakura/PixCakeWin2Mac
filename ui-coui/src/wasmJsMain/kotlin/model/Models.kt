@@ -220,3 +220,9 @@ data class MappingCheckResult(
     val reachable: Boolean,
     val checkedPath: String,
 )
+
+@Serializable
+data class MountedVolumeInfo(
+    val name: String,
+    val path: String,
+)

@@ -39,7 +39,7 @@ fun rememberPageBackdrop(): LayerBackdrop? {
 fun rememberMaterialBackdropProvider(backdrop: Backdrop?): MaterialBackdropProvider? {
     val active = LocalCouiBlurEnabled.current && backdrop != null && isRuntimeShaderSupported()
     return remember(backdrop, active) {
-        if (active && backdrop != null) {
+        if (active) {
             MaterialBackdropProvider { spec, shape ->
                 Modifier.couiViewBlur(backdrop = backdrop, style = spec.toViewBlurStyle(), shape = shape)
             }
@@ -53,7 +53,7 @@ fun rememberMaterialBackdropProvider(backdrop: Backdrop?): MaterialBackdropProvi
 fun rememberPopupMaterialBlur(backdrop: Backdrop?): MaterialBlurProvider? {
     val active = LocalCouiBlurEnabled.current && backdrop != null && isRuntimeShaderSupported()
     return remember(backdrop, active) {
-        if (active && backdrop != null) {
+        if (active) {
             MaterialBlurProvider { spec, shape ->
                 Modifier.couiMaterialBlur(backdrop = backdrop, style = spec.toMaterialBlurStyle(), shape = shape)
             }

@@ -1,5 +1,6 @@
 package ui
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -46,6 +48,7 @@ import model.DaemonStatusSnapshot
 import model.HubConfig
 import model.LocalConfig
 import model.MappingCheckResult
+import model.MountedVolumeInfo
 import model.PathMappingRule
 
 @Composable
@@ -54,9 +57,12 @@ internal fun SettingsPage(
     localCfg: LocalConfig,
     hubCfg: HubConfig,
     mappingChecks: Map<String, MappingCheckResult>,
+    mountedVolumes: List<MountedVolumeInfo>,
+    reduceBlur: Boolean,
     pendingQuickMapPrefix: String?,
     onConsumeQuickMapPrefix: () -> Unit,
     onOverlayOpenChanged: (Boolean) -> Unit,
+    onToggleReduceBlur: (Boolean) -> Unit,
     onPickFolder: (title: String, defaultPath: String?, onPicked: (String) -> Unit) -> Unit,
     onSave: (LocalConfig, HubConfig) -> Unit,
     onAutoDetectMappings: () -> Unit,
@@ -281,6 +287,39 @@ internal fun SettingsPage(
                             }
                         }
                     }
+                    if (mountedVolumes.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = if (isWindowsHost) "快速选择本机已挂载盘符：" else "快速选择本机已挂载卷（/Volumes）：",
+                                style = COUITheme.textStyles.bodyXS,
+                                color = colors.labelSecondary,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                mountedVolumes.forEach { vol ->
+                                    TextButton(
+                                        text = vol.name,
+                                        onClick = {
+                                            if (isWindowsHost) {
+                                                newMapWin = vol.path
+                                            } else {
+                                                newMapMac = vol.path
+                                            }
+                                            if (newMapLabel.isBlank()) {
+                                                newMapLabel = vol.name
+                                            }
+                                            mappingError = null
+                                        },
+                                        colors = ButtonDefaults.textButtonColors(),
+                                        minHeight = 28.dp,
+                                        insideMargin = PaddingValues(horizontal = 10.dp, vertical = 3.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
                     mappingError?.let { err ->
                         Text(
                             text = err,
@@ -488,8 +527,25 @@ internal fun SettingsPage(
                     item {
                         BasicComponent(
                             title = "自动探测本机外置盘与共享卷",
-                            summary = "按当前系统已挂载磁盘卷标自动推测 Win ⇄ Mac 路径映射",
-                            onClick = onAutoDetectMappings,
+                            summary = if (isWindowsHost) {
+                                "按当前系统已挂载磁盘卷标自动推测 Win ⇄ Mac 路径映射"
+                            } else {
+                                "扫描 /Volumes 外置卷并打开快速配对弹窗（当前已检测到 ${mountedVolumes.size} 个卷）"
+                            },
+                            onClick = {
+                                if (isWindowsHost) {
+                                    onAutoDetectMappings()
+                                } else {
+                                    val mappedMacs = hubCfg.mappings.map { it.macPrefix }.toSet()
+                                    val candidate = mountedVolumes.firstOrNull { it.path !in mappedMacs }
+                                        ?: mountedVolumes.firstOrNull()
+                                    if (candidate != null) {
+                                        openAddMappingDialog(candidate.path)
+                                    } else {
+                                        onShowMessage("当前未在 /Volumes 下检测到外置或共享挂载卷")
+                                    }
+                                }
+                            },
                         )
                     }
                 }
@@ -594,6 +650,14 @@ internal fun SettingsPage(
                             onSelectedIndexChange = { idx ->
                                 onSave(localCfg.copy(themeMode = themeValues[idx]), hubCfg)
                             },
+                        )
+                    }
+                    item {
+                        SwitchPreference(
+                            title = "减弱动态毛玻璃（Retina / 省电模式）",
+                            summary = "关闭悬浮底栏与弹窗的实时背景模糊着色器，降低 macOS Retina / 4K 屏 GPU 占用",
+                            checked = reduceBlur,
+                            onCheckedChange = onToggleReduceBlur,
                         )
                     }
                     item {

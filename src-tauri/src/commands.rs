@@ -19,7 +19,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 static COVER_THUMB_CACHE: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
@@ -41,6 +41,27 @@ pub struct MappingCheckResult {
     pub id: String,
     pub reachable: bool,
     pub checked_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MountedVolumeInfo {
+    pub name: String,
+    pub path: String,
+}
+
+fn annotate_macos_tcc_error(err: impl std::fmt::Display) -> String {
+    let raw = err.to_string();
+    #[cfg(target_os = "macos")]
+    {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("permission denied") || lower.contains("operation not permitted") {
+            return format!(
+                "{raw}（macOS 权限提示：请前往「系统设置 → 隐私与安全性 → 文件与文件夹」允许 PixCake Sync 访问外置/可移动宗卷）"
+            );
+        }
+    }
+    raw
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -505,7 +526,7 @@ pub async fn push_project(
                     Ok(msg)
                 }
                 Err(e) => {
-                    let msg = e.to_string();
+                    let msg = annotate_macos_tcc_error(e);
                     svc.record_failure(&account, project_id, None, &msg);
                     svc.log("error", format!("推送项目 {project_id} 失败：{msg}"));
                     Err(msg)
@@ -558,7 +579,7 @@ pub async fn pull_project(
                     Ok(msg)
                 }
                 Err(e) => {
-                    let msg = e.to_string();
+                    let msg = annotate_macos_tcc_error(e);
                     svc.record_failure(&account, project_id, None, &msg);
                     svc.log("error", format!("拉取项目 {project_id} 失败：{msg}"));
                     Err(msg)
@@ -779,6 +800,69 @@ pub fn auto_detect_mappings(state: State<'_, AppState>) -> Result<FullConfigPayl
         );
     }
     Ok(FullConfigPayload { local, hub })
+}
+
+/// Enumerate currently mounted external/shared volumes on the current OS for quick mapping setup.
+#[tauri::command]
+pub fn list_mounted_volumes() -> Result<Vec<MountedVolumeInfo>, String> {
+    let mut out = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(rd) = fs::read_dir("/Volumes") {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&p) {
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                }
+                if !p.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                out.push(MountedVolumeInfo {
+                    name,
+                    path: normalize_mac_path(&p.to_string_lossy()),
+                });
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let disks = sysinfo::Disks::new_with_refreshed_list();
+        for disk in disks.list() {
+            let mp = normalize_windows_path(&disk.mount_point().to_string_lossy());
+            if mp.eq_ignore_ascii_case("C:/") || !is_windows_abs_path(&mp) {
+                continue;
+            }
+            let vol_name = disk.name().to_string_lossy().trim().to_string();
+            let label = if vol_name.is_empty() {
+                mp.trim_end_matches('/').to_string()
+            } else {
+                format!("{vol_name} ({})", mp.trim_end_matches('/'))
+            };
+            out.push(MountedVolumeInfo {
+                name: label,
+                path: mp,
+            });
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+    Ok(out)
+}
+
+/// Hide the main window to system tray / menu bar (used by Cmd+W / Ctrl+W) and notify frontend.
+#[tauri::command]
+pub fn hide_main_window(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+    let _ = app.emit("window-visibility", false);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1040,6 +1124,8 @@ pub fn open_path_in_finder(state: State<'_, AppState>, path: String) -> Result<(
 pub fn load_system_cjk_font() -> Result<tauri::ipc::Response, String> {
     let candidates: &[&str] = if cfg!(target_os = "macos") {
         &[
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
             "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
             "/Library/Fonts/OPPO Sans 4.0.ttf",
         ]

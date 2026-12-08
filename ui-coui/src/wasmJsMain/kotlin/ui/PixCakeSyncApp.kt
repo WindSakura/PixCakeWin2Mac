@@ -60,6 +60,7 @@ import model.DaemonStatusSnapshot
 import model.HubConfig
 import model.LocalConfig
 import model.MappingCheckResult
+import model.MountedVolumeInfo
 import model.SyncProgressEvent
 import model.SyncStatusCode
 
@@ -103,6 +104,8 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
     var localCfg by remember { mutableStateOf(LocalConfig()) }
     var hubCfg by remember { mutableStateOf(HubConfig()) }
     var mappingChecks by remember { mutableStateOf<Map<String, MappingCheckResult>>(emptyMap()) }
+    var mountedVolumes by remember { mutableStateOf<List<MountedVolumeInfo>>(emptyList()) }
+    var reduceBlur by remember { mutableStateOf(TauriBridge.getPref("reduce_blur") == "1") }
     var busy by remember { mutableStateOf(false) }
     var errorBanner by remember { mutableStateOf<String?>(null) }
     var selectionMode by remember { mutableStateOf(false) }
@@ -215,6 +218,8 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
             }
         TauriBridge.checkMappings()
             .onSuccess { list -> mappingChecks = list.associateBy { it.id } }
+        TauriBridge.listMountedVolumes()
+            .onSuccess { mountedVolumes = it }
     }
 
     fun triggerSync() {
@@ -263,6 +268,12 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                     }
                 }
                 "sync_now" -> triggerSync()
+                "open_settings" -> {
+                    scope.launch { pagerState.animateScrollToPage(AppTab.Settings.ordinal) }
+                }
+                "hide_window" -> {
+                    scope.launch { TauriBridge.hideMainWindow() }
+                }
                 "escape" -> {
                     if (selectionMode) {
                         exitSelectionMode()
@@ -304,6 +315,10 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
     val textStyles = remember(fontFamily) { textStylesWithFont(fontFamily) }
 
     COUITheme(controller = controller, textStyles = textStyles) {
+        CompositionLocalProvider(
+            LocalCouiBlurEnabled provides !reduceBlur,
+            LocalIsMacOs provides (status.currentOs == "macos"),
+        ) {
         val shellBackdrop = rememberPageBackdrop()
         val barMaterialBackdrop = rememberMaterialBackdropProvider(shellBackdrop)
 
@@ -656,9 +671,15 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                 localCfg = localCfg,
                                 hubCfg = hubCfg,
                                 mappingChecks = mappingChecks,
+                                mountedVolumes = mountedVolumes,
+                                reduceBlur = reduceBlur,
                                 pendingQuickMapPrefix = pendingQuickMapPrefix,
                                 onConsumeQuickMapPrefix = { pendingQuickMapPrefix = null },
                                 onOverlayOpenChanged = { settingsOverlayOpen = it },
+                                onToggleReduceBlur = { enabled ->
+                                    reduceBlur = enabled
+                                    TauriBridge.setPref("reduce_blur", if (enabled) "1" else "0")
+                                },
                                 onPickFolder = { title, defaultPath, onPicked ->
                                     pickFolder(title, defaultPath, onPicked)
                                 },
@@ -698,6 +719,7 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                     }
                 }
             }
+        }
         }
     }
 }
