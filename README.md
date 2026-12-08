@@ -68,12 +68,12 @@ flowchart LR
 
 | 平台与架构 | 产物文件 | 说明 |
 | --- | --- | --- |
-| macOS Apple Silicon (`arm64`) 安装镜像 | `PixCakeSync-macos-arm64.dmg` | 双击打开并拖入「应用程序」的标准安装包 |
-| macOS Apple Silicon (`arm64`) 便携版 | `PixCakeSync-macos-arm64-portable.zip` | 解压即用的便携版（含 `PixCake Sync.app` 与 `portable/`） |
-| macOS Intel (`x64`) 安装镜像 | `PixCakeSync-macos-x64.dmg` | 双击打开并拖入「应用程序」的标准安装包 |
-| macOS Intel (`x64`) 便携版 | `PixCakeSync-macos-x64-portable.zip` | 解压即用的便携版（含 `PixCake Sync.app` 与 `portable/`） |
-| Windows (`x64`) 便携版 | `PixCakeSync-windows-x64-portable.zip` | 绿色免安装（含 `PixCakeSync.exe` 与 `portable/`） |
-| Windows (`x64`) 安装包 | `PixCakeSync-windows-x64-setup.exe` | 标准 NSIS 安装向导 |
+| macOS Apple Silicon (`arm64`) 安装镜像 | `PixCakeSync-v<版本号>-macos-arm64.dmg` | 双击打开并拖入「应用程序」的标准安装包 |
+| macOS Apple Silicon (`arm64`) 便携版 | `PixCakeSync-v<版本号>-macos-arm64-portable.zip` | 解压即用的便携版（含 `PixCake Sync.app` 与 `portable/`） |
+| macOS Intel (`x64`) 安装镜像 | `PixCakeSync-v<版本号>-macos-x64.dmg` | 双击打开并拖入「应用程序」的标准安装包 |
+| macOS Intel (`x64`) 便携版 | `PixCakeSync-v<版本号>-macos-x64-portable.zip` | 解压即用的便携版（含 `PixCake Sync.app` 与 `portable/`） |
+| Windows (`x64`) 便携版 | `PixCakeSync-v<版本号>-windows-x64-portable.zip` | 绿色免安装（含 `PixCakeSync.exe` 与 `portable/`） |
+| Windows (`x64`) 安装包 | `PixCakeSync-v<版本号>-windows-x64-setup.exe` | 标准 NSIS 安装向导 |
 
 ### 2. 首次配置（3 步完成）
 

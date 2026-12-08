@@ -52,6 +52,30 @@ private external fun jsListenSyncProgress(cb: (JsString) -> Unit): Int
 @JsFun("(id) => window.__pixcakeBridge.unlistenSyncProgress(id)")
 private external fun jsUnlistenSyncProgress(id: Int)
 
+@JsFun("(cb) => window.__pixcakeBridge.listenStateChanged(cb)")
+private external fun jsListenStateChanged(cb: (JsString) -> Unit): Int
+
+@JsFun("(id) => window.__pixcakeBridge.unlistenStateChanged(id)")
+private external fun jsUnlistenStateChanged(id: Int)
+
+@JsFun("(cb) => window.__pixcakeBridge.listenVisibility(cb)")
+private external fun jsListenVisibility(cb: (Boolean) -> Unit): Int
+
+@JsFun("(id) => window.__pixcakeBridge.unlistenVisibility(id)")
+private external fun jsUnlistenVisibility(id: Int)
+
+@JsFun("() => window.__pixcakeBridge.isDocumentVisible()")
+private external fun jsIsDocumentVisible(): Boolean
+
+@JsFun("(text) => window.__pixcakeBridge.copyText(text)")
+private external fun jsCopyText(text: String): Promise<JsBoolean>
+
+@JsFun("(key) => window.__pixcakeBridge.getPref(key)")
+private external fun jsGetPref(key: String): JsString
+
+@JsFun("(key, value) => window.__pixcakeBridge.setPref(key, value)")
+private external fun jsSetPref(key: String, value: String)
+
 @JsFun("(cb) => window.__pixcakeBridge.listenShortcuts(cb)")
 private external fun jsListenShortcuts(cb: (JsString) -> Unit): Int
 
@@ -133,6 +157,31 @@ object TauriBridge {
         jsUnlistenShortcuts(id)
     }
 
+    fun listenStateChanged(onReason: (String) -> Unit): Int =
+        jsListenStateChanged { raw -> onReason(raw.toString()) }
+
+    fun unlistenStateChanged(id: Int) {
+        jsUnlistenStateChanged(id)
+    }
+
+    fun listenVisibility(onVisible: (Boolean) -> Unit): Int =
+        jsListenVisibility(onVisible)
+
+    fun unlistenVisibility(id: Int) {
+        jsUnlistenVisibility(id)
+    }
+
+    fun isDocumentVisible(): Boolean = jsIsDocumentVisible()
+
+    suspend fun copyText(text: String): Boolean =
+        runCatching { jsCopyText(text).await<JsBoolean>().toBoolean() }.getOrDefault(false)
+
+    fun getPref(key: String): String = runCatching { jsGetPref(key).toString() }.getOrDefault("")
+
+    fun setPref(key: String, value: String) {
+        runCatching { jsSetPref(key, value) }
+    }
+
     suspend fun loadProjectCoverBytes(path: String): ByteArray? {
         return runCatching {
             val token = jsPrepareCoverBytes(path).await<JsString>().toString()
@@ -181,18 +230,37 @@ object TauriBridge {
         buildJsonObject { put("paused", paused) },
     )
 
-    suspend fun setProjectAutoSync(projectId: Long, enabled: Boolean): Result<DaemonStatusSnapshot> = call(
+    suspend fun setProjectAutoSync(
+        account: String,
+        projectId: Long,
+        enabled: Boolean,
+    ): Result<DaemonStatusSnapshot> = call(
         "set_project_auto_sync",
         buildJsonObject {
+            put("account", account)
             put("projectId", projectId)
             put("enabled", enabled)
         },
     )
 
-    suspend fun batchSetProjectAutoSync(projectIds: List<Long>, enabled: Boolean): Result<DaemonStatusSnapshot> = call(
+    suspend fun batchSetProjectAutoSync(
+        items: List<Pair<String, Long>>,
+        enabled: Boolean,
+    ): Result<DaemonStatusSnapshot> = call(
         "batch_set_project_auto_sync",
         buildJsonObject {
-            put("projectIds", buildJsonArray { projectIds.forEach { add(it) } })
+            put("projectIds", buildJsonArray { items.forEach { add(it.second) } })
+            put(
+                "items",
+                buildJsonArray {
+                    items.forEach { (account, projectId) ->
+                        addJsonObject {
+                            put("account", account)
+                            put("projectId", projectId)
+                        }
+                    }
+                },
+            )
             put("enabled", enabled)
         },
     )

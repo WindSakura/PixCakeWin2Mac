@@ -1,11 +1,11 @@
 use pixcake_core::config::{
-    detect_runtime_paths, save_hub_config, save_local_config, HubConfig, LocalConfig,
-    PathMappingRule, ProjectSelectionMode,
+    acquire_hub_lock, detect_runtime_paths, save_hub_config, save_local_config, HubConfig,
+    LocalConfig, PathMappingRule, ProjectSelectionMode,
 };
 use pixcake_core::hub::{
     heal_synced_markers, inspect_project_detail, load_local_sync_state, pull_project_from_hub,
-    push_project_to_hub, resolve_conflict, restore_project_revision, scan_projects,
-    ConflictResolution, SyncStatus,
+    push_project_to_hub, resolve_conflict, restore_project_revision, rollback_backup_and_sync_state,
+    scan_projects, ConflictResolution, SyncStatus,
 };
 use pixcake_core::daemon::{SyncEngineService, SyncProgressEvent};
 use pixcake_core::paths::{
@@ -677,4 +677,150 @@ fn test_project_detail_cover_and_revision_restore() {
     assert_eq!(healed, 1);
     let healed_state = load_local_sync_state(&fresh_paths);
     assert!(healed_state.projects.contains_key(&format!("{account}:{pid}")));
+}
+
+#[test]
+fn test_rollback_syncs_state_and_disables_auto_sync() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let photo = root.join("photos/a.jpg");
+    fs::create_dir_all(photo.parent().unwrap()).unwrap();
+    fs::write(&photo, b"jpg").unwrap();
+
+    let app_dir = root.join("app");
+    let data_dir = root.join("data");
+    let hub_dir = root.join("hub");
+    fs::create_dir_all(app_dir.join("portable")).unwrap();
+    fs::create_dir_all(&hub_dir).unwrap();
+
+    let account = "user_42";
+    let pid = 10042i64;
+    let idx_db = data_dir.join(format!("db/{account}/db/personal/user-base.db"));
+    create_user_base(&idx_db, false);
+    let ori_str = photo.to_string_lossy().replace('\\', "/");
+    {
+        let conn = Connection::open(&idx_db).unwrap();
+        conn.execute(
+            "INSERT INTO project (id, userId, name, type, path, update_time, created_time, disable, cloudProjectType, thumbnailCount, editedCount)
+             VALUES (?1, 42, 'RollbackSafety', 1, ?2, 1000, 1000, 0, -1, 1, 0)",
+            rusqlite::params![pid, ori_str],
+        )
+        .unwrap();
+    }
+    let proj_db = data_dir.join(format!("db/{account}/project_{pid}/project.db"));
+    create_project_db(&proj_db, pid, 42, &ori_str, "", "", 1);
+
+    let paths = detect_runtime_paths(Some(&app_dir));
+    let local_cfg = LocalConfig {
+        pixcake_data_dir: data_dir.to_string_lossy().into_owned(),
+        sync_hub_dir: hub_dir.to_string_lossy().into_owned(),
+        ..LocalConfig::default()
+    };
+    let mut hub_cfg = HubConfig::default();
+    hub_cfg.set_project_auto_sync_for(account, pid, true);
+    save_local_config(&paths, &local_cfg).unwrap();
+    save_hub_config(&hub_dir, &hub_cfg).unwrap();
+
+    // Push rev1 (star=1), edit to star=4 & push rev2, restore rev1 via pull/restore, then rollback
+    let head1 = push_project_to_hub(&paths, &local_cfg, &hub_cfg, account, pid, false).unwrap();
+    {
+        let conn = Connection::open(&proj_db).unwrap();
+        conn.execute("UPDATE thumbnail SET starLevel = 4", []).unwrap();
+    }
+    let _head2 = push_project_to_hub(&paths, &local_cfg, &hub_cfg, account, pid, false).unwrap();
+
+    // Restore rev1 creates a backup journal of rev2; then pull rev2 creates a backup journal of rev1
+    let _ = restore_project_revision(&paths, &local_cfg, &hub_cfg, account, pid, &head1.rev_id, false, true).unwrap();
+    let pull2 = pull_project_from_hub(&paths, &local_cfg, &hub_cfg, account, pid, false, false, true).unwrap();
+    assert!(pull2.applied);
+
+    // Now roll back pull2 -> starLevel returns to 1 AND auto_sync is automatically disabled!
+    let jdir = pull2.journal_dir.unwrap();
+    let (st, disabled_auto) =
+        rollback_backup_and_sync_state(&paths, &local_cfg, &mut hub_cfg, &jdir, true).unwrap();
+    assert_eq!(st.status, "rolled_back");
+    assert!(disabled_auto);
+    assert!(!hub_cfg.is_project_auto_sync_for(account, pid));
+
+    // Local state marker must now point to head1 (not head2), and status is RemoteAhead with auto_sync=false
+    let state = load_local_sync_state(&paths);
+    let marker = state.projects.get(&format!("{account}:{pid}")).unwrap();
+    assert_eq!(marker.last_synced_rev, head1.rev_id);
+    let views = scan_projects(&local_cfg, &hub_cfg, &state, false).unwrap();
+    assert_eq!(views[0].status, SyncStatus::RemoteAhead);
+    assert!(!views[0].auto_sync);
+}
+
+#[test]
+fn test_deleted_local_project_not_resurrected_and_account_isolation() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let photo = root.join("photos/del.jpg");
+    fs::create_dir_all(photo.parent().unwrap()).unwrap();
+    fs::write(&photo, b"jpg").unwrap();
+
+    let app_dir = root.join("app");
+    let data_dir = root.join("data");
+    let hub_dir = root.join("hub");
+    fs::create_dir_all(app_dir.join("portable")).unwrap();
+    fs::create_dir_all(&hub_dir).unwrap();
+
+    let account = "user_77";
+    let pid = 55501i64;
+    let idx_db = data_dir.join(format!("db/{account}/db/personal/user-base.db"));
+    create_user_base(&idx_db, false);
+    let ori_str = photo.to_string_lossy().replace('\\', "/");
+    {
+        let conn = Connection::open(&idx_db).unwrap();
+        conn.execute(
+            "INSERT INTO project (id, userId, name, type, path, update_time, created_time, disable, cloudProjectType, thumbnailCount, editedCount)
+             VALUES (?1, 77, 'ToBeDeleted', 1, ?2, 1000, 1000, 0, -1, 1, 0)",
+            rusqlite::params![pid, ori_str],
+        )
+        .unwrap();
+    }
+    create_project_db(
+        &data_dir.join(format!("db/{account}/project_{pid}/project.db")),
+        pid,
+        77,
+        &ori_str,
+        "",
+        "",
+        0,
+    );
+
+    let paths = detect_runtime_paths(Some(&app_dir));
+    let local_cfg = LocalConfig {
+        pixcake_data_dir: data_dir.to_string_lossy().into_owned(),
+        sync_hub_dir: hub_dir.to_string_lossy().into_owned(),
+        ..LocalConfig::default()
+    };
+    let mut hub_cfg = HubConfig::default();
+    hub_cfg.set_project_auto_sync_for(account, pid, true);
+    assert!(hub_cfg.is_project_auto_sync_for(account, pid));
+    assert!(!hub_cfg.is_project_auto_sync_for("user_88", pid));
+
+    push_project_to_hub(&paths, &local_cfg, &hub_cfg, account, pid, false).unwrap();
+
+    // Mark project deleted in local PixCake (disable=1)
+    {
+        let conn = Connection::open(&idx_db).unwrap();
+        conn.execute("UPDATE project SET disable = 1 WHERE id = ?1", [pid]).unwrap();
+    }
+
+    let views = scan_projects(&local_cfg, &hub_cfg, &load_local_sync_state(&paths), false).unwrap();
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].status, SyncStatus::LocalDeleted);
+
+    // Verify hub lockfile acquisition & release
+    let lock = acquire_hub_lock(&hub_dir, "test-lock", std::time::Duration::from_millis(200)).unwrap();
+    assert!(acquire_hub_lock(&hub_dir, "test-lock", std::time::Duration::from_millis(120)).is_err());
+    drop(lock);
+    assert!(acquire_hub_lock(&hub_dir, "test-lock", std::time::Duration::from_millis(200)).is_ok());
+
+    // Verify cloud_preset_record_v2.paletteJsonPath is in PATH_FIELDS allowlist
+    assert_eq!(
+        pixcake_core::db::lookup_path_field_kind("cloud_preset_record_v2", "paletteJsonPath"),
+        Some("attachment")
+    );
 }

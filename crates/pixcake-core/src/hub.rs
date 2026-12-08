@@ -1,12 +1,17 @@
-use crate::config::{atomic_write_json, current_os_name, HubConfig, LocalConfig, RuntimePaths};
-use crate::db::{compute_project_fingerprint, list_local_projects, LocalProjectEntry};
+use crate::config::{
+    acquire_hub_lock, atomic_write_json, current_os_name, save_hub_config, HubConfig, LocalConfig,
+    RuntimePaths,
+};
+use crate::db::{
+    compute_project_fingerprint, is_project_deleted_locally, list_local_projects, LocalProjectEntry,
+};
 use crate::paths::{
     detect_unmapped_prefixes, extract_workspace_relative, parent_dir_string, resolve_local_file,
     split_project_paths, translate_path, TargetOs,
 };
 use crate::snapshot::{
-    export_snapshot, import_snapshot, is_ephemeral_cache_path, verify_snapshot, ImportOptions,
-    ImportOutcome, SnapshotManifest,
+    export_snapshot, import_snapshot, is_ephemeral_cache_path, rollback_import, verify_snapshot,
+    ImportJournalState, ImportOptions, ImportOutcome, SnapshotManifest,
 };
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -14,6 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 use uuid::Uuid;
 
 static COVER_PATH_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
@@ -27,6 +33,7 @@ pub enum SyncStatus {
     PendingApply,
     LocalOnly,
     RemoteOnly,
+    LocalDeleted,
     Conflict,
     MissingLocalDb,
 }
@@ -363,7 +370,7 @@ pub fn scan_projects(
 
         match (local, remote) {
             (Some(l), Some(r)) => {
-                let auto_sync = hub_cfg.is_project_auto_sync(l.project_id);
+                let auto_sync = hub_cfg.is_project_auto_sync_for(&l.account, l.project_id);
                 let cover_path = resolve_cover_path(local_cfg, hub_dir, Some(l), Some(r));
                 if !l.has_project_db {
                     views.push(SyncedProjectView {
@@ -395,7 +402,67 @@ pub fn scan_projects(
                     continue;
                 }
 
-                let local_fp = compute_project_fingerprint(l).unwrap_or_default();
+                let local_fp = match compute_project_fingerprint(l) {
+                    Ok(fp) if !fp.is_empty() => fp,
+                    Ok(_) => {
+                        views.push(SyncedProjectView {
+                            project_id: l.project_id,
+                            account: l.account.clone(),
+                            name: l.name.clone(),
+                            status: SyncStatus::MissingLocalDb,
+                            auto_sync,
+                            has_local: true,
+                            has_remote: true,
+                            thumbnail_count: l.thumbnail_count,
+                            edited_count: l.edited_count,
+                            star_count: l.star_count,
+                            local_updated_ms: l.update_time,
+                            remote_updated_utc: Some(format_rfc3339_local(&r.updated_utc)),
+                            remote_source_os: Some(r.source_os.clone()),
+                            remote_source_device: Some(r.source_device_name.clone()),
+                            remote_rev_id: Some(r.rev_id.clone()),
+                            local_rev_id: marker.map(|m| m.last_synced_rev.clone()),
+                            app_version: l.app_version.clone(),
+                            status_detail: "无法计算本机项目指纹".into(),
+                            last_error: Some("本机项目指纹为空，已暂停自动同步以防误判".into()),
+                            unmapped_prefixes: Vec::new(),
+                            remote_thumbnail_count: r.thumbnail_count,
+                            remote_edited_count: r.edited_count,
+                            remote_star_count: r.star_count,
+                            cover_path,
+                        });
+                        continue;
+                    }
+                    Err(err) => {
+                        views.push(SyncedProjectView {
+                            project_id: l.project_id,
+                            account: l.account.clone(),
+                            name: l.name.clone(),
+                            status: SyncStatus::MissingLocalDb,
+                            auto_sync,
+                            has_local: true,
+                            has_remote: true,
+                            thumbnail_count: l.thumbnail_count,
+                            edited_count: l.edited_count,
+                            star_count: l.star_count,
+                            local_updated_ms: l.update_time,
+                            remote_updated_utc: Some(format_rfc3339_local(&r.updated_utc)),
+                            remote_source_os: Some(r.source_os.clone()),
+                            remote_source_device: Some(r.source_device_name.clone()),
+                            remote_rev_id: Some(r.rev_id.clone()),
+                            local_rev_id: marker.map(|m| m.last_synced_rev.clone()),
+                            app_version: l.app_version.clone(),
+                            status_detail: format!("读取本机项目数据库失败：{err}"),
+                            last_error: Some(err.to_string()),
+                            unmapped_prefixes: Vec::new(),
+                            remote_thumbnail_count: r.thumbnail_count,
+                            remote_edited_count: r.edited_count,
+                            remote_star_count: r.star_count,
+                            cover_path,
+                        });
+                        continue;
+                    }
+                };
                 let is_known_ancestor = r.history.iter().any(|h| h.content_fingerprint == local_fp);
                 let (status, detail) = if local_fp == r.content_fingerprint {
                     (SyncStatus::Synced, "双端内容完全一致".to_string())
@@ -470,7 +537,7 @@ pub fn scan_projects(
                 });
             }
             (Some(l), None) => {
-                let auto_sync = hub_cfg.is_project_auto_sync(l.project_id);
+                let auto_sync = hub_cfg.is_project_auto_sync_for(&l.account, l.project_id);
                 let (status, detail) = if !l.has_project_db {
                     (SyncStatus::MissingLocalDb, "本机 project.db 缺失".to_string())
                 } else {
@@ -505,8 +572,14 @@ pub fn scan_projects(
                 });
             }
             (None, Some(r)) => {
-                let auto_sync = hub_cfg.is_project_auto_sync(r.project_id);
-                let (status, detail) = if pixcake_running {
+                let auto_sync = hub_cfg.is_project_auto_sync_for(&r.account, r.project_id);
+                let locally_deleted = is_project_deleted_locally(data_dir, &r.account, r.project_id);
+                let (status, detail) = if locally_deleted {
+                    (
+                        SyncStatus::LocalDeleted,
+                        "该项目已在本机像素蛋糕中删除或移入回收站，已停止自动拉回".to_string(),
+                    )
+                } else if pixcake_running {
                     (
                         SyncStatus::PendingApply,
                         format!("同步仓新项目（来自 {}），等待像素蛋糕退出后导入", r.source_os),
@@ -570,6 +643,11 @@ pub fn push_project_to_hub(
 ) -> Result<HubProjectHead> {
     let data_dir = Path::new(&local_cfg.pixcake_data_dir);
     let hub_dir = Path::new(&local_cfg.sync_hub_dir);
+    let _hub_lock = acquire_hub_lock(
+        hub_dir,
+        &format!("proj-{account}-{project_id}"),
+        Duration::from_secs(15),
+    )?;
     let local_proj = list_local_projects(data_dir)?
         .into_iter()
         .find(|p| p.project_id == project_id && p.account == account)
@@ -728,6 +806,11 @@ pub fn pull_project_from_hub(
 
     let data_dir = Path::new(&local_cfg.pixcake_data_dir);
     let hub_dir = Path::new(&local_cfg.sync_hub_dir);
+    let _hub_lock = acquire_hub_lock(
+        hub_dir,
+        &format!("proj-{account}-{project_id}"),
+        Duration::from_secs(15),
+    )?;
     let proj_hub = hub_project_dir(hub_dir, account, project_id);
     let head_file = proj_hub.join("head.json");
     if !head_file.is_file() {
@@ -848,6 +931,9 @@ pub fn resolve_conflict(
 ) -> Result<String> {
     match resolution {
         ConflictResolution::KeepLocal => {
+            if !skip_process_check {
+                crate::process::ensure_pixcake_closed()?;
+            }
             let head = push_project_to_hub(paths, local_cfg, hub_cfg, account, project_id, true)?;
             Ok(format!("已保留本机版本并推送至同步仓（{}）", head.rev_id))
         }
@@ -1094,6 +1180,11 @@ pub fn restore_project_revision(
 
     let data_dir = Path::new(&local_cfg.pixcake_data_dir);
     let hub_dir = Path::new(&local_cfg.sync_hub_dir);
+    let _hub_lock = acquire_hub_lock(
+        hub_dir,
+        &format!("proj-{account}-{project_id}"),
+        Duration::from_secs(15),
+    )?;
     let proj_hub = hub_project_dir(hub_dir, account, project_id);
     let head_file = proj_hub.join("head.json");
     if !head_file.is_file() {
@@ -1224,4 +1315,78 @@ pub fn heal_synced_markers(paths: &RuntimePaths, local_cfg: &LocalConfig) -> Res
         save_local_sync_state(paths, &local_state)?;
     }
     Ok(healed)
+}
+
+/// Roll back a transactional import/update backup and reconcile `local-state.json` + `HubConfig`:
+/// - Updates (or clears) the local sync marker to match the rolled-back database content.
+/// - Automatically disables `auto_sync` for the rolled-back project so the background daemon
+///   does not immediately pull the newer remote revision and overwrite the rollback.
+pub fn rollback_backup_and_sync_state(
+    paths: &RuntimePaths,
+    local_cfg: &LocalConfig,
+    hub_cfg: &mut HubConfig,
+    journal_dir: &Path,
+    skip_process_check: bool,
+) -> Result<(ImportJournalState, bool)> {
+    let st = rollback_import(journal_dir, skip_process_check)?;
+
+    let data_dir = Path::new(&local_cfg.pixcake_data_dir);
+    let hub_dir = Path::new(&local_cfg.sync_hub_dir);
+    let key = state_key(&st.account, st.project_id);
+    let mut local_state = load_local_sync_state(paths);
+
+    let local_fp = list_local_projects(data_dir)
+        .ok()
+        .and_then(|list| {
+            list.into_iter()
+                .find(|p| p.project_id == st.project_id && p.account == st.account)
+        })
+        .and_then(|lp| compute_project_fingerprint(&lp).ok());
+
+    let head_file = hub_project_dir(hub_dir, &st.account, st.project_id).join("head.json");
+    let matched_rev = if let (Some(fp), true) = (&local_fp, head_file.is_file()) {
+        fs::read_to_string(&head_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<HubProjectHead>(&s).ok())
+            .and_then(|head| {
+                if head.content_fingerprint == *fp {
+                    Some((head.rev_id, fp.clone()))
+                } else {
+                    head.history
+                        .into_iter()
+                        .find(|h| h.content_fingerprint == *fp)
+                        .map(|h| (h.rev_id, fp.clone()))
+                }
+            })
+    } else {
+        None
+    };
+
+    if let Some((rev_id, fp)) = matched_rev {
+        local_state.projects.insert(
+            key,
+            ProjectSyncMarker {
+                project_id: st.project_id,
+                account: st.account.clone(),
+                last_synced_rev: rev_id,
+                last_synced_fingerprint: fp,
+                last_synced_utc: chrono::Utc::now().to_rfc3339(),
+            },
+        );
+    } else {
+        local_state.projects.remove(&key);
+    }
+    save_local_sync_state(paths, &local_state)?;
+
+    let mut disabled_auto_sync = false;
+    if hub_cfg.is_project_auto_sync_for(&st.account, st.project_id) {
+        hub_cfg.set_project_auto_sync_for(&st.account, st.project_id, false);
+        hub_cfg.updated_by = local_cfg.device_name.clone();
+        if !local_cfg.sync_hub_dir.trim().is_empty() {
+            let _ = save_hub_config(hub_dir, hub_cfg);
+        }
+        disabled_auto_sync = true;
+    }
+
+    Ok((st, disabled_auto_sync))
 }

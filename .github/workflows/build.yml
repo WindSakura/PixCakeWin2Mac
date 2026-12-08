@@ -112,6 +112,9 @@ jobs:
       - name: Run pure Rust pixcake-core tests
         run: cargo test -p pixcake-core
 
+      - name: Check Rust workspace compilation
+        run: cargo check --workspace
+
       - name: Install Tauri CLI v2
         uses: taiki-e/install-action@v2
         with:

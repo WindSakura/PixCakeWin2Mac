@@ -2854,10 +2854,12 @@ dependencies = [
  "pixcake-core",
  "serde",
  "serde_json",
+ "sysinfo",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-notification",
+ "uuid",
 ]
 
 [[package]]

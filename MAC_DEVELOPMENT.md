@@ -1,4 +1,6 @@
-# macOS 端开发交接
+# macOS 端开发交接（历史归档）
+
+> **状态说明**：本文档记录了早期 Python 原型阶段的 Windows ⇄ macOS 数据库逆向笔记与 `pixcake-local-project-v1` 快照协议设计，现已由纯 Rust 同步内核 [`crates/pixcake-core`](crates/pixcake-core) 与 Tauri v2 桌面客户端全面实现双向同步、冲突检测与一键回滚。保留本文档仅作数据结构逆向参考，最新构建与使用方式请查阅 [`README.md`](README.md)。
 
 ## 目标与状态
 

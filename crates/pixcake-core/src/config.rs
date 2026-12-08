@@ -1,8 +1,10 @@
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -48,10 +50,16 @@ pub struct HubConfig {
     pub version: u32,
     pub mappings: Vec<PathMappingRule>,
     pub selection_mode: ProjectSelectionMode,
-    /// Project IDs explicitly enabled for auto-sync (when `selection_mode == SelectedOnly`).
+    /// Project IDs explicitly enabled for auto-sync (legacy ID-only format).
     pub enabled_projects: BTreeSet<i64>,
-    /// Project IDs explicitly ignored (when `selection_mode == AllLocal`).
+    /// Project IDs explicitly ignored (legacy ID-only format).
     pub ignored_projects: BTreeSet<i64>,
+    /// Account-scoped project keys (`account:project_id`) explicitly enabled for auto-sync.
+    #[serde(default)]
+    pub enabled_project_keys: BTreeSet<String>,
+    /// Account-scoped project keys (`account:project_id`) explicitly ignored.
+    #[serde(default)]
+    pub ignored_project_keys: BTreeSet<String>,
     pub include_originals: bool,
     pub max_snapshots_per_project: usize,
     pub updated_utc: String,
@@ -66,6 +74,8 @@ impl Default for HubConfig {
             selection_mode: ProjectSelectionMode::SelectedOnly,
             enabled_projects: BTreeSet::new(),
             ignored_projects: BTreeSet::new(),
+            enabled_project_keys: BTreeSet::new(),
+            ignored_project_keys: BTreeSet::new(),
             include_originals: false,
             max_snapshots_per_project: 5,
             updated_utc: chrono::Utc::now().to_rfc3339(),
@@ -74,11 +84,33 @@ impl Default for HubConfig {
     }
 }
 
+pub fn project_scope_key(account: &str, project_id: i64) -> String {
+    format!("{account}:{project_id}")
+}
+
 impl HubConfig {
     pub fn is_project_auto_sync(&self, project_id: i64) -> bool {
         match self.selection_mode {
             ProjectSelectionMode::SelectedOnly => self.enabled_projects.contains(&project_id),
             ProjectSelectionMode::AllLocal => !self.ignored_projects.contains(&project_id),
+        }
+    }
+
+    pub fn is_project_auto_sync_for(&self, account: &str, project_id: i64) -> bool {
+        let key = project_scope_key(account, project_id);
+        match self.selection_mode {
+            ProjectSelectionMode::SelectedOnly => {
+                if self.ignored_project_keys.contains(&key) {
+                    return false;
+                }
+                self.enabled_project_keys.contains(&key) || self.enabled_projects.contains(&project_id)
+            }
+            ProjectSelectionMode::AllLocal => {
+                if self.enabled_project_keys.contains(&key) {
+                    return true;
+                }
+                !(self.ignored_project_keys.contains(&key) || self.ignored_projects.contains(&project_id))
+            }
         }
     }
 
@@ -96,6 +128,35 @@ impl HubConfig {
                     self.ignored_projects.remove(&project_id);
                 } else {
                     self.ignored_projects.insert(project_id);
+                }
+            }
+        }
+        self.updated_utc = chrono::Utc::now().to_rfc3339();
+    }
+
+    pub fn set_project_auto_sync_for(&mut self, account: &str, project_id: i64, enabled: bool) {
+        let key = project_scope_key(account, project_id);
+        match self.selection_mode {
+            ProjectSelectionMode::SelectedOnly => {
+                if enabled {
+                    self.enabled_project_keys.insert(key.clone());
+                    self.ignored_project_keys.remove(&key);
+                } else {
+                    self.enabled_project_keys.remove(&key);
+                    if self.enabled_projects.contains(&project_id) {
+                        self.ignored_project_keys.insert(key);
+                    }
+                }
+            }
+            ProjectSelectionMode::AllLocal => {
+                if enabled {
+                    self.ignored_project_keys.remove(&key);
+                    if self.ignored_projects.contains(&project_id) {
+                        self.enabled_project_keys.insert(key);
+                    }
+                } else {
+                    self.ignored_project_keys.insert(key.clone());
+                    self.enabled_project_keys.remove(&key);
                 }
             }
         }
@@ -195,13 +256,6 @@ pub fn default_pixcake_data_dir() -> PathBuf {
 }
 
 pub fn default_sync_hub_dir() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    {
-        let wdx = PathBuf::from("/Volumes/WDX SN770");
-        if wdx.is_dir() {
-            return wdx.join("PixCakeSyncHub");
-        }
-    }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("PixCakeSyncHub")
@@ -306,11 +360,77 @@ pub fn load_hub_config(hub_dir: &Path) -> Result<HubConfig> {
     Ok(cfg)
 }
 
+/// Cross-machine advisory lockfile guard stored under `<hub_dir>/.locks/<name>.lock`.
+/// Automatically evicts stale locks older than 10 minutes and removes the lockfile on drop.
+pub struct HubLockGuard {
+    lock_path: PathBuf,
+}
+
+impl Drop for HubLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+pub fn acquire_hub_lock(hub_dir: &Path, name: &str, timeout: Duration) -> Result<HubLockGuard> {
+    const STALE_SECS: u64 = 600;
+    let locks_dir = hub_dir.join(".locks");
+    fs::create_dir_all(&locks_dir)?;
+    let safe_name: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let lock_path = locks_dir.join(format!("{safe_name}.lock"));
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut f) => {
+                let _ = writeln!(
+                    f,
+                    "pid={} device={} utc={}",
+                    std::process::id(),
+                    current_device_label(),
+                    chrono::Utc::now().to_rfc3339()
+                );
+                return Ok(HubLockGuard { lock_path });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = fs::metadata(&lock_path) {
+                    if let Ok(modified) = meta.modified() {
+                        if SystemTime::now()
+                            .duration_since(modified)
+                            .map(|d| d.as_secs() > STALE_SECS)
+                            .unwrap_or(false)
+                        {
+                            let _ = fs::remove_file(&lock_path);
+                            continue;
+                        }
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return Err(anyhow!(
+                        "同步仓正在被另一台设备写入（锁文件：{}），请稍后重试。",
+                        lock_path.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 pub fn save_hub_config(hub_dir: &Path, cfg: &HubConfig) -> Result<()> {
     if hub_dir.as_os_str().is_empty() {
         return Err(anyhow!("同步仓目录不能为空"));
     }
     fs::create_dir_all(hub_dir)?;
+    let _lock = acquire_hub_lock(hub_dir, "hub-config", Duration::from_secs(5))?;
     atomic_write_json(&hub_dir.join("hub-config.json"), cfg)
 }
 
@@ -327,6 +447,18 @@ pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         Uuid::new_v4().simple()
     ));
     fs::write(&tmp, text.as_bytes())?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    let mut last_err = None;
+    for attempt in 0..6u64 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(30 * (attempt + 1)));
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(last_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow!("原子写入失败：{}", path.display())))
 }

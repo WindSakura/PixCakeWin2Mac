@@ -39,6 +39,14 @@ pub fn reject_symlink(path: &Path) -> Result<()> {
         if meta.file_type().is_symlink() {
             return Err(anyhow!("安全策略拒绝符号链接：{}", path.display()));
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(anyhow!("安全策略拒绝重解析点/目录联接：{}", path.display()));
+            }
+        }
     }
     Ok(())
 }

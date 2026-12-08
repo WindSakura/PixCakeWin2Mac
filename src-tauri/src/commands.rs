@@ -6,10 +6,12 @@ use pixcake_core::daemon::{DaemonStatusSnapshot, SyncEngineService, SyncProgress
 use pixcake_core::hub::{
     inspect_project_detail, pull_project_from_hub, push_project_to_hub,
     resolve_conflict as core_resolve_conflict, restore_project_revision as core_restore_revision,
-    ConflictResolution, ProjectDetailInfo,
+    rollback_backup_and_sync_state, ConflictResolution, ProjectDetailInfo,
 };
-use pixcake_core::paths::{normalize_mac_path, normalize_windows_path};
-use pixcake_core::snapshot::rollback_import;
+use pixcake_core::paths::{
+    is_mac_abs_path, is_windows_abs_path, normalize_mac_path, normalize_windows_path,
+    reject_symlink,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -93,6 +95,13 @@ pub fn save_configs(
     mut local: LocalConfig,
     mut hub: HubConfig,
 ) -> Result<FullConfigPayload, String> {
+    if state.service.paths.portable && local.launch_at_login {
+        return Err(
+            "便携模式为保证零系统目录残留，不支持开启系统开机自启动；如需开机自启请使用标准安装版。"
+                .to_string(),
+        );
+    }
+
     let current_auto = crate::autostart::is_autostart_enabled();
     if local.launch_at_login != current_auto {
         let applied = crate::autostart::set_autostart_enabled(local.launch_at_login)
@@ -111,7 +120,21 @@ pub fn save_configs(
     for rule in &mut hub.mappings {
         rule.windows_prefix = normalize_windows_path(&rule.windows_prefix);
         rule.mac_prefix = normalize_mac_path(&rule.mac_prefix);
+        if !is_windows_abs_path(&rule.windows_prefix) {
+            return Err(format!(
+                "映射「{}」的 Windows 前缀无效（需以盘符开头，如 V:/）：{}",
+                rule.label, rule.windows_prefix
+            ));
+        }
+        if !is_mac_abs_path(&rule.mac_prefix) {
+            return Err(format!(
+                "映射「{}」的 macOS 前缀无效（需以 / 开头，如 /Volumes/Photos）：{}",
+                rule.label, rule.mac_prefix
+            ));
+        }
     }
+    local.poll_interval_secs = local.poll_interval_secs.clamp(5, 3600);
+    hub.max_snapshots_per_project = hub.max_snapshots_per_project.clamp(2, 50);
     hub.updated_utc = chrono::Utc::now().to_rfc3339();
     hub.updated_by = local.device_name.clone();
 
@@ -128,6 +151,12 @@ pub fn save_configs(
 
 #[tauri::command]
 pub fn set_autostart(state: State<'_, AppState>, enabled: bool) -> Result<bool, String> {
+    if state.service.paths.portable && enabled {
+        return Err(
+            "便携模式为保证零系统目录残留，不支持开启系统开机自启动；如需开机自启请使用标准安装版。"
+                .to_string(),
+        );
+    }
     let applied = crate::autostart::set_autostart_enabled(enabled).map_err(|e| e.to_string())?;
     if let Ok(mut local) = load_local_config(&state.service.paths) {
         local.launch_at_login = applied;
@@ -181,11 +210,16 @@ pub fn set_project_auto_sync(
     state: State<'_, AppState>,
     project_id: i64,
     enabled: bool,
+    account: Option<String>,
 ) -> Result<DaemonStatusSnapshot, String> {
     let local = load_local_config(&state.service.paths).map_err(|e| e.to_string())?;
     let hub_dir = PathBuf::from(&local.sync_hub_dir);
     let mut hub = load_hub_config(&hub_dir).map_err(|e| e.to_string())?;
-    hub.set_project_auto_sync(project_id, enabled);
+    if let Some(acc) = account.as_deref().filter(|s| !s.trim().is_empty()) {
+        hub.set_project_auto_sync_for(acc, project_id, enabled);
+    } else {
+        hub.set_project_auto_sync(project_id, enabled);
+    }
     hub.updated_by = local.device_name.clone();
     save_hub_config(&hub_dir, &hub).map_err(|e| e.to_string())?;
     state.service.log(
@@ -206,19 +240,32 @@ pub fn batch_set_project_auto_sync(
     state: State<'_, AppState>,
     project_ids: Vec<i64>,
     enabled: bool,
+    items: Option<Vec<ProjectRef>>,
 ) -> Result<DaemonStatusSnapshot, String> {
-    if project_ids.is_empty() {
+    let has_items = items.as_ref().map(|v| !v.is_empty()).unwrap_or(false);
+    if project_ids.is_empty() && !has_items {
         return Err("请先选择至少一个项目".to_string());
     }
     let local = load_local_config(&state.service.paths).map_err(|e| e.to_string())?;
     let hub_dir = PathBuf::from(&local.sync_hub_dir);
     let mut hub = load_hub_config(&hub_dir).map_err(|e| e.to_string())?;
-    let mut unique_ids = project_ids;
-    unique_ids.sort_unstable();
-    unique_ids.dedup();
-    for pid in &unique_ids {
-        hub.set_project_auto_sync(*pid, enabled);
-    }
+    let count = if let Some(refs) = items.filter(|v| !v.is_empty()) {
+        let mut seen = std::collections::HashSet::new();
+        for item in &refs {
+            if seen.insert((item.account.clone(), item.project_id)) {
+                hub.set_project_auto_sync_for(&item.account, item.project_id, enabled);
+            }
+        }
+        seen.len()
+    } else {
+        let mut unique_ids = project_ids;
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+        for pid in &unique_ids {
+            hub.set_project_auto_sync(*pid, enabled);
+        }
+        unique_ids.len()
+    };
     hub.updated_by = local.device_name.clone();
     save_hub_config(&hub_dir, &hub).map_err(|e| e.to_string())?;
     state.service.log(
@@ -226,7 +273,7 @@ pub fn batch_set_project_auto_sync(
         format!(
             "已批量{} {} 个项目的自动同步",
             if enabled { "开启" } else { "关闭" },
-            unique_ids.len()
+            count
         ),
     );
     state
@@ -445,6 +492,7 @@ pub async fn push_project(
     let svc = state.service.clone();
     tauri::async_runtime::spawn_blocking(move || {
         svc.with_sync_lock(|| {
+            pixcake_core::process::ensure_pixcake_closed().map_err(|e| e.to_string())?;
             let (local, hub) = svc.load_configs().map_err(|e| e.to_string())?;
             match push_project_to_hub(&svc.paths, &local, &hub, &account, project_id, force) {
                 Ok(head) => {
@@ -481,6 +529,7 @@ pub async fn pull_project(
     let svc = state.service.clone();
     tauri::async_runtime::spawn_blocking(move || {
         svc.with_sync_lock(|| {
+            pixcake_core::process::ensure_pixcake_closed().map_err(|e| e.to_string())?;
             let (local, hub) = svc.load_configs().map_err(|e| e.to_string())?;
             match pull_project_from_hub(
                 &svc.paths,
@@ -531,6 +580,7 @@ pub async fn resolve_conflict(
     let svc = state.service.clone();
     tauri::async_runtime::spawn_blocking(move || {
         svc.with_sync_lock(|| {
+            pixcake_core::process::ensure_pixcake_closed().map_err(|e| e.to_string())?;
             let (local, hub) = svc.load_configs().map_err(|e| e.to_string())?;
             let res = match resolution.as_str() {
                 "keep_local" => ConflictResolution::KeepLocal,
@@ -565,9 +615,25 @@ pub async fn rollback_backup(
     let svc = state.service.clone();
     tauri::async_runtime::spawn_blocking(move || {
         svc.with_sync_lock(|| {
-            let st = rollback_import(Path::new(&journal_dir), false).map_err(|e| e.to_string())?;
+            let (local, mut hub) = svc.load_configs().map_err(|e| e.to_string())?;
+            let (st, disabled_auto) = rollback_backup_and_sync_state(
+                &svc.paths,
+                &local,
+                &mut hub,
+                Path::new(&journal_dir),
+                false,
+            )
+            .map_err(|e| e.to_string())?;
+            svc.clear_failure(&st.account, st.project_id);
             svc.invalidate_backup_cache();
-            let msg = format!("已回滚项目「{}」({})", st.project_name, st.project_id);
+            let msg = if disabled_auto {
+                format!(
+                    "已回滚项目「{}」({})，并自动关闭该项目的自动同步以防被远端新版覆盖",
+                    st.project_name, st.project_id
+                )
+            } else {
+                format!("已回滚项目「{}」({})", st.project_name, st.project_id)
+            };
             svc.log("warn", &msg);
             Ok(msg)
         })
@@ -647,60 +713,71 @@ pub fn check_mappings(state: State<'_, AppState>) -> Result<Vec<MappingCheckResu
 #[tauri::command]
 pub fn auto_detect_mappings(state: State<'_, AppState>) -> Result<FullConfigPayload, String> {
     let (local, mut hub) = state.service.load_configs().map_err(|e| e.to_string())?;
+    let mut added = 0usize;
     let mut add_if_missing = |label: &str, win: &str, mac: &str| {
         let wn = normalize_windows_path(win);
         let mn = normalize_mac_path(mac);
+        if !is_windows_abs_path(&wn) || !is_mac_abs_path(&mn) {
+            return;
+        }
         let exists = hub
             .mappings
             .iter()
             .any(|r| r.windows_prefix.eq_ignore_ascii_case(&wn) && r.mac_prefix == mn);
         if !exists {
             hub.mappings.push(PathMappingRule {
-                id: format!("auto-{}", hub.mappings.len() + 1),
+                id: format!("auto-{}", uuid::Uuid::new_v4().simple()),
                 label: label.to_string(),
                 windows_prefix: wn,
                 mac_prefix: mn,
             });
+            added += 1;
         }
     };
 
-    #[cfg(target_os = "macos")]
-    {
-        if Path::new("/Volumes/3T-1").is_dir() {
-            add_if_missing("照片盘 3T-1", "V:/", "/Volumes/3T-1");
-            if Path::new("/Volumes/3T-1/NEX5R").is_dir() {
-                add_if_missing("照片盘 3T-1（旧盘符 Y:）", "Y:/", "/Volumes/3T-1");
-            }
-        }
-        if Path::new("/Volumes/WDX SN770").is_dir() {
-            add_if_missing("共享盘 WDX SN770", "D:/", "/Volumes/WDX SN770");
-        }
-        if Path::new("/Volumes/WindowsX").is_dir() {
-            add_if_missing("Windows 系统盘", "C:/", "/Volumes/WindowsX");
-        }
-    }
-
+    // Dynamically inspect currently mounted disks & volume names using sysinfo (no hardcoded personal drives).
+    let disks = sysinfo::Disks::new_with_refreshed_list();
     #[cfg(target_os = "windows")]
     {
-        if Path::new("V:\\").is_dir() {
-            add_if_missing("照片盘 3T-1", "V:/", "/Volumes/3T-1");
-            if Path::new("V:\\NEX5R").is_dir() {
-                add_if_missing("照片盘 3T-1（旧盘符 Y:）", "Y:/", "/Volumes/3T-1");
+        for disk in disks.list() {
+            let mp = disk.mount_point().to_string_lossy().replace('\\', "/");
+            let norm_mp = normalize_windows_path(&mp);
+            if norm_mp.eq_ignore_ascii_case("C:/") || !is_windows_abs_path(&norm_mp) {
+                continue;
             }
-        }
-        if Path::new("D:\\").is_dir() {
-            add_if_missing("共享盘 WDX SN770", "D:/", "/Volumes/WDX SN770");
-        }
-        if Path::new("C:\\").is_dir() {
-            add_if_missing("Windows 系统盘", "C:/", "/Volumes/WindowsX");
+            let vol_name = disk.name().to_string_lossy().trim().to_string();
+            if vol_name.is_empty() || vol_name.contains('/') || vol_name.contains('\\') {
+                continue;
+            }
+            let mac_guess = format!("/Volumes/{vol_name}");
+            let label = format!("{vol_name} ({})", norm_mp.trim_end_matches('/'));
+            add_if_missing(&label, &norm_mp, &mac_guess);
         }
     }
 
-    hub.updated_utc = chrono::Utc::now().to_rfc3339();
-    hub.updated_by = local.device_name.clone();
-    save_hub_config(Path::new(&local.sync_hub_dir), &hub).map_err(|e| e.to_string())?;
-    state.service.clear_all_failures();
-    state.service.log("info", "已自动探测并保存常用路径映射");
+    #[cfg(target_os = "macos")]
+    {
+        // Only pair mounted /Volumes/<name> if we can match against existing unmapped Windows drive letters
+        // or leave user to confirm via folder picker rather than fabricating fake drive letters.
+        let _ = disks;
+    }
+
+    if added > 0 {
+        hub.updated_utc = chrono::Utc::now().to_rfc3339();
+        hub.updated_by = local.device_name.clone();
+        if !local.sync_hub_dir.trim().is_empty() {
+            save_hub_config(Path::new(&local.sync_hub_dir), &hub).map_err(|e| e.to_string())?;
+        }
+        state.service.clear_all_failures();
+        state
+            .service
+            .log("info", format!("已自动探测并添加 {added} 条共享卷路径映射"));
+    } else {
+        state.service.log(
+            "info",
+            "未发现新的可自动配对共享卷（请在上方手动添加 Windows 盘符与 macOS /Volumes 卷的对应关系）",
+        );
+    }
     Ok(FullConfigPayload { local, hub })
 }
 
@@ -765,6 +842,7 @@ pub async fn restore_project_revision(
     let svc = state.service.clone();
     tauri::async_runtime::spawn_blocking(move || {
         svc.with_sync_lock(|| {
+            pixcake_core::process::ensure_pixcake_closed().map_err(|e| e.to_string())?;
             let (local, hub) = svc.load_configs().map_err(|e| e.to_string())?;
             let outcome = core_restore_revision(
                 &svc.paths,
@@ -904,10 +982,12 @@ pub async fn load_project_cover(
     .map_err(|e| e.to_string())?
 }
 
-/// Open a local folder (or file's parent folder) in Finder (macOS) / Explorer (Windows).
+/// Open a local folder (or file's parent folder) in Finder (macOS) / Explorer (Windows),
+/// restricted to configured PixCake data/workspace/hub/mapping roots for safety.
 #[tauri::command]
-pub fn open_path_in_finder(path: String) -> Result<(), String> {
+pub fn open_path_in_finder(state: State<'_, AppState>, path: String) -> Result<(), String> {
     let p = Path::new(&path);
+    reject_symlink(p).map_err(|e| e.to_string())?;
     let target = if p.is_dir() {
         p
     } else if let Some(parent) = p.parent().filter(|pp| pp.is_dir()) {
@@ -915,17 +995,39 @@ pub fn open_path_in_finder(path: String) -> Result<(), String> {
     } else {
         return Err(format!("路径在本机不存在：{path}"));
     };
+    let canon = fs::canonicalize(target).map_err(|e| e.to_string())?;
+    let (local, hub) = state.service.load_configs().map_err(|e| e.to_string())?;
+    let is_win = current_os_name() == "windows";
+    let mut allowed: Vec<PathBuf> = cached_allowed_cover_roots(&state.service)?;
+    if let Ok(app_canon) = fs::canonicalize(&state.service.paths.app_dir) {
+        allowed.push(app_canon);
+    }
+    for rule in &hub.mappings {
+        let prefix = if is_win {
+            &rule.windows_prefix
+        } else {
+            &rule.mac_prefix
+        };
+        if let Ok(c) = fs::canonicalize(prefix) {
+            allowed.push(c);
+        }
+    }
+    let _ = local;
+    if !allowed.iter().any(|root| canon.starts_with(root)) {
+        return Err("目标目录不在已配置的像素蛋糕数据目录、同步仓或路径映射范围内".into());
+    }
+
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
-            .arg(target)
+            .arg(&canon)
             .spawn()
             .map_err(|e| e.to_string())?;
     }
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("explorer")
-            .arg(target)
+            .arg(&canon)
             .spawn()
             .map_err(|e| e.to_string())?;
     }
@@ -943,8 +1045,9 @@ pub fn load_system_cjk_font() -> Result<tauri::ipc::Response, String> {
         ]
     } else if cfg!(target_os = "windows") {
         &[
-            "C:\\Windows\\Fonts\\simhei.ttf",
+            "C:\\Windows\\Fonts\\msyh.ttc",
             "C:\\Windows\\Fonts\\msyh.ttf",
+            "C:\\Windows\\Fonts\\simhei.ttf",
         ]
     } else {
         &[

@@ -27,10 +27,7 @@ fun main() {
             if (bytes != null && bytes.isNotEmpty()) {
                 val family = runCatching {
                     FontFamily(
-                        Font(identity = "OPPOSans4-Regular", getData = { bytes }, weight = FontWeight.Normal),
-                        Font(identity = "OPPOSans4-Medium", getData = { bytes }, weight = FontWeight.Medium),
-                        Font(identity = "OPPOSans4-SemiBold", getData = { bytes }, weight = FontWeight.SemiBold),
-                        Font(identity = "OPPOSans4-Bold", getData = { bytes }, weight = FontWeight.Bold),
+                        Font(identity = "OPPOSans4", getData = { bytes }, weight = FontWeight.Normal),
                     )
                 }.getOrNull()
                 if (family != null) {

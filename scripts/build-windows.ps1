@@ -13,9 +13,9 @@ Write-Host "==> 2/3 Running pure Rust pixcake-core tests..."
 Push-Location $Root
 cargo test -p pixcake-core
 
-Write-Host "==> 3/3 Building Tauri v2 Windows release binary & portable bundle..."
+Write-Host "==> 3/3 Building Tauri v2 Windows NSIS installer & portable bundle..."
 Push-Location (Join-Path $Root "src-tauri")
-cargo tauri build --no-bundle
+cargo tauri build --bundles nsis
 Pop-Location
 
 $PortableDir = Join-Path $Root "dist-windows-portable"
@@ -24,5 +24,9 @@ $Exe = Join-Path $Root "target\release\pixcake-sync-app.exe"
 if (Test-Path $Exe) {
     Copy-Item -Force $Exe (Join-Path $PortableDir "PixCakeSync.exe")
     Write-Host "Portable Windows build ready at: $PortableDir"
+}
+$NsisDir = Join-Path $Root "target\release\bundle\nsis"
+if (Test-Path $NsisDir) {
+    Write-Host "NSIS installer ready under: $NsisDir"
 }
 Pop-Location

@@ -4,66 +4,104 @@ mod commands;
 use commands::AppState;
 use pixcake_core::config::{detect_runtime_paths, load_local_config, save_local_config};
 use pixcake_core::daemon::SyncEngineService;
+use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
+use uuid::Uuid;
 
-const SINGLE_INSTANCE_ADDR: &str = "127.0.0.1:47391";
-const SINGLE_INSTANCE_HELLO: &[u8] = b"PIXCAKE_SYNC_SHOW_V1";
-const SINGLE_INSTANCE_ACK: &[u8] = b"PIXCAKE_SYNC_OK_V1";
+const SINGLE_INSTANCE_SHOW: &str = "PIXCAKE_SYNC_SHOW_V2:";
+const SINGLE_INSTANCE_PING: &str = "PIXCAKE_SYNC_PING_V2:";
+const SINGLE_INSTANCE_ACK: &str = "PIXCAKE_SYNC_OK_V2:";
+
+fn try_wake_existing_instance(lock_file: &Path, start_in_background: bool) -> bool {
+    let Ok(content) = fs::read_to_string(lock_file) else {
+        return false;
+    };
+    let Some((port_str, token)) = content.trim().split_once(':') else {
+        return false;
+    };
+    let Ok(port) = port_str.parse::<u16>() else {
+        return false;
+    };
+    if token.len() < 16 {
+        return false;
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    let req = if start_in_background {
+        format!("{SINGLE_INSTANCE_PING}{token}")
+    } else {
+        format!("{SINGLE_INSTANCE_SHOW}{token}")
+    };
+    if stream.write_all(req.as_bytes()).is_ok() {
+        let mut buf = [0u8; 96];
+        if let Ok(n) = stream.read(&mut buf) {
+            let expected = format!("{SINGLE_INSTANCE_ACK}{token}");
+            if &buf[..n] == expected.as_bytes() {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let start_in_background = std::env::args().any(|a| a == "--background");
-    let instance_listener = match TcpListener::bind(SINGLE_INSTANCE_ADDR) {
-        Ok(l) => Some(l),
-        Err(_) => {
-            if let Ok(mut stream) = TcpStream::connect_timeout(
-                &SINGLE_INSTANCE_ADDR.parse().unwrap(),
-                Duration::from_millis(400),
-            ) {
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
-                let msg = if start_in_background {
-                    b"PIXCAKE_SYNC_PING_V1".as_slice()
-                } else {
-                    SINGLE_INSTANCE_HELLO
-                };
-                if stream.write_all(msg).is_ok() {
-                    let mut buf = [0u8; 32];
-                    if let Ok(n) = stream.read(&mut buf) {
-                        if &buf[..n] == SINGLE_INSTANCE_ACK {
-                            return;
-                        }
-                    }
-                }
-            }
-            None
-        }
-    };
     let paths = detect_runtime_paths(None);
+    let _ = fs::create_dir_all(&paths.app_dir);
+    let lock_file = paths.app_dir.join(".instance.lock");
+
+    if try_wake_existing_instance(&lock_file, start_in_background) {
+        return;
+    }
+
+    let instance_token = Uuid::new_v4().simple().to_string();
+    let instance_listener = TcpListener::bind("127.0.0.1:0").ok().and_then(|listener| {
+        let port = listener.local_addr().ok()?.port();
+        let _ = fs::write(&lock_file, format!("{port}:{instance_token}"));
+        Some((listener, instance_token))
+    });
+
     let service = SyncEngineService::new(paths);
 
     if start_in_background {
         service.log("info", "以开机自启动模式静默启动，后台常驻同步已激活");
     }
 
+    let shared_app_handle: Arc<Mutex<Option<AppHandle>>> = Arc::new(Mutex::new(None));
+
     // Background sync watcher loop:
     // - Polls PixCake process state every 3s so exit triggers immediate outbox/inbox sync
     // - Runs periodic sync check every `poll_interval_secs`
     let bg_service = service.clone();
+    let bg_handle_slot = shared_app_handle.clone();
     std::thread::spawn(move || {
         let mut last_poll = Instant::now() - Duration::from_secs(3600);
         let mut was_running = pixcake_core::process::is_pixcake_running();
         loop {
             std::thread::sleep(Duration::from_secs(3));
             let now_running = pixcake_core::process::is_pixcake_running();
+            let state_flipped = now_running != was_running;
             let just_exited = was_running && !now_running;
             was_running = now_running;
+
+            if state_flipped {
+                if let Some(ref handle) = *bg_handle_slot.lock().unwrap_or_else(|e| e.into_inner()) {
+                    let _ = handle.emit("state-changed", "process");
+                }
+            }
 
             let interval = load_local_config(&bg_service.paths)
                 .map(|c| c.poll_interval_secs.max(5))
@@ -71,14 +109,22 @@ pub fn run() {
 
             if just_exited || last_poll.elapsed() >= Duration::from_secs(interval) {
                 last_poll = Instant::now();
-                if let Err(err) = bg_service.run_sync_cycle(false) {
-                    bg_service.log("error", format!("后台同步异常：{err}"));
+                match bg_service.run_sync_cycle(false) {
+                    Ok(_) => {
+                        if let Some(ref handle) = *bg_handle_slot.lock().unwrap_or_else(|e| e.into_inner()) {
+                            let _ = handle.emit("state-changed", "sync_cycle");
+                        }
+                    }
+                    Err(err) => {
+                        bg_service.log("error", format!("后台同步异常：{err}"));
+                    }
                 }
             }
         }
     });
 
     let close_service = service.clone();
+    let setup_handle_slot = shared_app_handle.clone();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -86,6 +132,8 @@ pub fn run() {
             service: service.clone(),
         })
         .setup(move |app| {
+            *setup_handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(app.handle().clone());
+
             // Forward backend sync progress events to the COUI frontend
             let progress_handle = app.handle().clone();
             service.set_progress_listener(move |ev| {
@@ -103,25 +151,28 @@ pub fn run() {
                     .show();
             });
 
-            // Wake main window when a duplicate instance is launched
-            if let Some(listener) = instance_listener {
+            // Wake main window when a duplicate instance is launched with matching auth token
+            if let Some((listener, expected_token)) = instance_listener {
                 let wake_handle = app.handle().clone();
                 std::thread::spawn(move || {
+                    let expected_show = format!("{SINGLE_INSTANCE_SHOW}{expected_token}");
+                    let expected_ping = format!("{SINGLE_INSTANCE_PING}{expected_token}");
+                    let ack = format!("{SINGLE_INSTANCE_ACK}{expected_token}");
                     for stream in listener.incoming().flatten() {
                         let mut s = stream;
                         let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
-                        let mut buf = [0u8; 32];
+                        let mut buf = [0u8; 96];
                         if let Ok(n) = s.read(&mut buf) {
                             let req = &buf[..n];
-                            if req == SINGLE_INSTANCE_HELLO {
-                                let _ = s.write_all(SINGLE_INSTANCE_ACK);
+                            if req == expected_show.as_bytes() {
+                                let _ = s.write_all(ack.as_bytes());
                                 if let Some(win) = wake_handle.get_webview_window("main") {
                                     let _ = win.show();
                                     let _ = win.unminimize();
                                     let _ = win.set_focus();
                                 }
-                            } else if req == b"PIXCAKE_SYNC_PING_V1" {
-                                let _ = s.write_all(SINGLE_INSTANCE_ACK);
+                            } else if req == expected_ping.as_bytes() {
+                                let _ = s.write_all(ack.as_bytes());
                             }
                         }
                     }
@@ -155,8 +206,10 @@ pub fn run() {
                     }
                     "sync_now" => {
                         let svc = tray_service.clone();
+                        let emit_handle = app.clone();
                         std::thread::spawn(move || {
                             let _ = svc.run_sync_cycle(true);
+                            let _ = emit_handle.emit("state-changed", "tray_sync");
                         });
                     }
                     "toggle_pause" => {
@@ -171,6 +224,7 @@ pub fn run() {
                                     "已从托盘恢复后台自动同步"
                                 },
                             );
+                            let _ = app.emit("state-changed", "tray_pause");
                         }
                     }
                     "quit" => {
@@ -241,7 +295,11 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("PixCake Sync 客户端初始化失败");
 
-    app.run(|app_handle, event| {
+    let exit_lock_file = lock_file.clone();
+    app.run(move |app_handle, event| {
+        if let RunEvent::Exit = event {
+            let _ = fs::remove_file(&exit_lock_file);
+        }
         #[cfg(target_os = "macos")]
         if let RunEvent::Reopen {
             has_visible_windows,
@@ -257,7 +315,7 @@ pub fn run() {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (app_handle, event);
+            let _ = app_handle;
         }
     });
 }

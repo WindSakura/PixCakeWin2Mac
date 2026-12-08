@@ -2,6 +2,18 @@ package model
 
 import kotlinx.serialization.Serializable
 
+object SyncStatusCode {
+    const val SYNCED = "synced"
+    const val LOCAL_AHEAD = "local_ahead"
+    const val REMOTE_AHEAD = "remote_ahead"
+    const val PENDING_APPLY = "pending_apply"
+    const val LOCAL_ONLY = "local_only"
+    const val REMOTE_ONLY = "remote_only"
+    const val LOCAL_DELETED = "local_deleted"
+    const val CONFLICT = "conflict"
+    const val MISSING_LOCAL_DB = "missing_local_db"
+}
+
 @Serializable
 data class PathMappingRule(
     val id: String,
@@ -17,6 +29,8 @@ data class HubConfig(
     val selectionMode: String = "selected_only",
     val enabledProjects: List<Long> = emptyList(),
     val ignoredProjects: List<Long> = emptyList(),
+    val enabledProjectKeys: List<String> = emptyList(),
+    val ignoredProjectKeys: List<String> = emptyList(),
     val includeOriginals: Boolean = false,
     val maxSnapshotsPerProject: Int = 5,
     val updatedUtc: String = "",

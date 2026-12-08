@@ -14,8 +14,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 pub const INDEX_RELATIVES: [&str; 2] = ["db/personal/user-base.db", "db/user-base.db"];
 
-/// Allowlisted path fields inside `project.db`.
-pub const PATH_FIELDS: [(&str, &str, &str); 10] = [
+/// Allowlisted path fields inside `project.db` (aligned 1:1 with `pixcake_sync.py` v1 protocol).
+pub const PATH_FIELDS: [(&str, &str, &str); 11] = [
     ("thumbnail", "originalImagePath", "original"),
     ("thumbnail", "thumbnailImagePath", "attachment"),
     ("thumbnail", "smallOriginPath", "attachment"),
@@ -25,6 +25,7 @@ pub const PATH_FIELDS: [(&str, &str, &str); 10] = [
     ("thumb_opt_record_bak", "presetJsonPath", "attachment"),
     ("thumb_opt_record_bak", "paletteJsonPath", "attachment"),
     ("cloud_preset_record_v2", "presetJsonPath", "attachment"),
+    ("cloud_preset_record_v2", "paletteJsonPath", "attachment"),
     ("scene_enhance_cache", "cachePath", "attachment"),
 ];
 
@@ -424,6 +425,44 @@ pub fn list_local_projects(data_dir: &Path) -> Result<Vec<LocalProjectEntry>> {
     Ok(results)
 }
 
+/// Check whether a project was explicitly deleted or moved to recycle bin locally in `user-base.db`.
+pub fn is_project_deleted_locally(data_dir: &Path, account: &str, project_id: i64) -> bool {
+    let Some(index_db) = find_target_index(data_dir, account) else {
+        return false;
+    };
+    let Ok(conn) = open_readonly(&index_db) else {
+        return false;
+    };
+    let Ok(tables) = existing_tables(&conn) else {
+        return false;
+    };
+    if tables.contains("project") {
+        let disabled: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM \"project\" WHERE \"id\"=?1 AND \"disable\" != 0 LIMIT 1",
+                [project_id],
+                |r| r.get(0),
+            )
+            .ok();
+        if disabled.is_some() {
+            return true;
+        }
+    }
+    for trash_table in ["recycle_bin_project", "cloudTrash"] {
+        if tables.contains(trash_table) {
+            if let Ok(cols) = table_columns(&conn, trash_table) {
+                if cols.iter().any(|c| c == "id") {
+                    let sql = format!("SELECT 1 FROM \"{trash_table}\" WHERE \"id\"=?1 LIMIT 1");
+                    if conn.query_row(&sql, [project_id], |r| r.get::<_, i64>(0)).is_ok() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn check_target_conflicts(
     index_db: Option<&Path>,
     data_dir: &Path,
@@ -600,56 +639,164 @@ pub fn compute_project_fingerprint(entry: &LocalProjectEntry) -> Result<String> 
         let mut ordered_summary: BTreeMap<String, String> = BTreeMap::new();
 
         if tables.contains("thumbnail") {
-            let mut stmt = conn.prepare(
-                "SELECT id, starLevel, currentOptRecordId, lastOptRecordId, update_time, oriFileFastMD5, uuidKey FROM thumbnail ORDER BY id",
-            )?;
-            let mut acc = String::new();
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let id: i64 = r.get(0).unwrap_or(0);
-                let star: i64 = r.get(1).unwrap_or(0);
-                let cur: i64 = r.get(2).unwrap_or(0);
-                let last: i64 = r.get(3).unwrap_or(0);
-                let upd: i64 = r.get(4).unwrap_or(0);
-                let md5: String = r.get(5).unwrap_or_default();
-                let uuid: String = r.get(6).unwrap_or_default();
-                acc.push_str(&format!("{id}|{star}|{cur}|{last}|{upd}|{md5}|{uuid};"));
+            let cols: HashSet<String> = table_columns(&conn, "thumbnail")?.into_iter().collect();
+            let wanted = [
+                "id",
+                "starLevel",
+                "currentOptRecordId",
+                "lastOptRecordId",
+                "update_time",
+                "oriFileFastMD5",
+                "uuidKey",
+            ];
+            let selected: Vec<&str> = wanted
+                .iter()
+                .copied()
+                .filter(|c| cols.contains(*c))
+                .collect();
+            if !selected.is_empty() {
+                let order = if cols.contains("id") { " ORDER BY \"id\"" } else { "" };
+                let col_expr = selected
+                    .iter()
+                    .map(|c| format!("\"{c}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!("SELECT {col_expr} FROM \"thumbnail\"{order}");
+                let mut stmt = conn.prepare(&sql)?;
+                let mut acc = String::new();
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    for idx in 0..selected.len() {
+                        if idx > 0 {
+                            acc.push('|');
+                        }
+                        match r.get_ref(idx) {
+                            Ok(ValueRef::Integer(i)) => acc.push_str(&i.to_string()),
+                            Ok(ValueRef::Text(b)) => acc.push_str(&String::from_utf8_lossy(b)),
+                            Ok(ValueRef::Real(f)) => acc.push_str(&f.to_string()),
+                            _ => {}
+                        }
+                    }
+                    acc.push(';');
+                }
+                ordered_summary.insert("thumbnail".into(), acc);
             }
-            ordered_summary.insert("thumbnail".into(), acc);
         }
         if tables.contains("presets_config_detail") {
-            let mut stmt = conn.prepare(
-                "SELECT id, thumbId, beautifyCfg, paletteCfg, update_time FROM presets_config_detail ORDER BY id",
-            )?;
-            let mut acc = String::new();
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let id: i64 = r.get(0).unwrap_or(0);
-                let tid: i64 = r.get(1).unwrap_or(0);
-                let b: String = r.get(2).unwrap_or_default();
-                let p: String = r.get(3).unwrap_or_default();
-                let u: i64 = r.get(4).unwrap_or(0);
-                acc.push_str(&format!("{id}|{tid}|{u}|{}|{};", b.len(), p.len()));
-                hasher.update(b.as_bytes());
-                hasher.update(p.as_bytes());
+            let cols: HashSet<String> = table_columns(&conn, "presets_config_detail")?.into_iter().collect();
+            let wanted = ["id", "thumbId", "beautifyCfg", "paletteCfg", "update_time"];
+            let selected: Vec<&str> = wanted
+                .iter()
+                .copied()
+                .filter(|c| cols.contains(*c))
+                .collect();
+            if !selected.is_empty() {
+                let order = if cols.contains("id") { " ORDER BY \"id\"" } else { "" };
+                let col_expr = selected
+                    .iter()
+                    .map(|c| format!("\"{c}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!("SELECT {col_expr} FROM \"presets_config_detail\"{order}");
+                let mut stmt = conn.prepare(&sql)?;
+                let mut acc = String::new();
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    for (idx, col_name) in selected.iter().enumerate() {
+                        if idx > 0 {
+                            acc.push('|');
+                        }
+                        match r.get_ref(idx) {
+                            Ok(ValueRef::Integer(i)) => acc.push_str(&i.to_string()),
+                            Ok(ValueRef::Text(b)) => {
+                                if *col_name == "beautifyCfg" || *col_name == "paletteCfg" {
+                                    acc.push_str(&b.len().to_string());
+                                    hasher.update(b);
+                                } else {
+                                    acc.push_str(&String::from_utf8_lossy(b));
+                                }
+                            }
+                            Ok(ValueRef::Real(f)) => acc.push_str(&f.to_string()),
+                            _ => {}
+                        }
+                    }
+                    acc.push(';');
+                }
+                ordered_summary.insert("presets_config_detail".into(), acc);
             }
-            ordered_summary.insert("presets_config_detail".into(), acc);
         }
         if tables.contains("thumb_opt_record") {
-            let mut stmt = conn.prepare(
-                "SELECT id, uuid, thumbnailId, created_time, optJson FROM thumb_opt_record ORDER BY id",
-            )?;
-            let mut acc = String::new();
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let id: i64 = r.get(0).unwrap_or(0);
-                let uuid: String = r.get(1).unwrap_or_default();
-                let tid: i64 = r.get(2).unwrap_or(0);
-                let ct: i64 = r.get(3).unwrap_or(0);
-                let oj: String = r.get(4).unwrap_or_default();
-                acc.push_str(&format!("{id}|{uuid}|{tid}|{ct}|{oj};"));
+            let cols: HashSet<String> = table_columns(&conn, "thumb_opt_record")?.into_iter().collect();
+            let wanted = ["id", "uuid", "thumbnailId", "created_time", "optJson"];
+            let selected: Vec<&str> = wanted
+                .iter()
+                .copied()
+                .filter(|c| cols.contains(*c))
+                .collect();
+            if !selected.is_empty() {
+                let order = if cols.contains("id") { " ORDER BY \"id\"" } else { "" };
+                let col_expr = selected
+                    .iter()
+                    .map(|c| format!("\"{c}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!("SELECT {col_expr} FROM \"thumb_opt_record\"{order}");
+                let mut stmt = conn.prepare(&sql)?;
+                let mut acc = String::new();
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    for idx in 0..selected.len() {
+                        if idx > 0 {
+                            acc.push('|');
+                        }
+                        match r.get_ref(idx) {
+                            Ok(ValueRef::Integer(i)) => acc.push_str(&i.to_string()),
+                            Ok(ValueRef::Text(b)) => acc.push_str(&String::from_utf8_lossy(b)),
+                            Ok(ValueRef::Real(f)) => acc.push_str(&f.to_string()),
+                            _ => {}
+                        }
+                    }
+                    acc.push(';');
+                }
+                ordered_summary.insert("thumb_opt_record".into(), acc);
             }
-            ordered_summary.insert("thumb_opt_record".into(), acc);
+        }
+        if tables.contains("fr_cluster2thumb") {
+            let cols: HashSet<String> = table_columns(&conn, "fr_cluster2thumb")?.into_iter().collect();
+            let wanted = ["id", "thumb_id", "project_id"];
+            let selected: Vec<&str> = wanted
+                .iter()
+                .copied()
+                .filter(|c| cols.contains(*c))
+                .collect();
+            if !selected.is_empty() {
+                let order = if cols.contains("id") { " ORDER BY \"id\"" } else { "" };
+                let col_expr = selected
+                    .iter()
+                    .map(|c| format!("\"{c}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!("SELECT {col_expr} FROM \"fr_cluster2thumb\"{order}");
+                if let Ok(mut stmt) = conn.prepare(&sql) {
+                    let mut acc = String::new();
+                    if let Ok(mut rows) = stmt.query([]) {
+                        while let Ok(Some(r)) = rows.next() {
+                            for idx in 0..selected.len() {
+                                if idx > 0 {
+                                    acc.push('|');
+                                }
+                                match r.get_ref(idx) {
+                                    Ok(ValueRef::Integer(i)) => acc.push_str(&i.to_string()),
+                                    Ok(ValueRef::Text(b)) => acc.push_str(&String::from_utf8_lossy(b)),
+                                    _ => {}
+                                }
+                            }
+                            acc.push(';');
+                        }
+                    }
+                    ordered_summary.insert("fr_cluster2thumb".into(), acc);
+                }
+            }
         }
         for (k, v) in ordered_summary {
             hasher.update(k.as_bytes());
