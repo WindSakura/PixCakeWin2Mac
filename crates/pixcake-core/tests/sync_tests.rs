@@ -1,19 +1,24 @@
 use pixcake_core::config::{
-    acquire_hub_lock, detect_runtime_paths, save_hub_config, save_local_config, HubConfig,
-    LocalConfig, PathMappingRule, ProjectSelectionMode,
+    acquire_hub_lock, atomic_write_json, detect_runtime_paths, load_hub_config, mutate_hub_config,
+    save_hub_config, save_local_config, HubConfig, LocalConfig, PathMappingRule,
+    ProjectSelectionMode, SyncPolicy,
 };
+use pixcake_core::daemon::{SyncEngineService, SyncProgressEvent, SyncTrigger};
+use pixcake_core::db::{compute_project_fingerprint, list_local_projects};
 use pixcake_core::hub::{
     heal_synced_markers, inspect_project_detail, load_local_sync_state, pull_project_from_hub,
-    push_project_to_hub, resolve_conflict, restore_project_revision, rollback_backup_and_sync_state,
-    scan_projects, ConflictResolution, SyncStatus,
+    push_project_to_hub, resolve_conflict, restore_project_revision,
+    restore_project_revision_and_sync_state, rollback_backup_and_sync_state, scan_projects,
+    ConflictResolution, SyncStatus,
 };
-use pixcake_core::daemon::{SyncEngineService, SyncProgressEvent};
 use pixcake_core::paths::{
     detect_unmapped_prefixes, extract_drive_or_volume_prefix, extract_unmapped_prefixes_from_error,
-    is_prefix_mapped, translate_path, TargetOs,
+    is_mac_abs_path, is_prefix_mapped, is_windows_abs_path, is_windows_unc_path,
+    normalize_windows_path, parent_dir_string, translate_path, TargetOs,
 };
 use pixcake_core::snapshot::{
-    export_snapshot, import_snapshot, rollback_import, verify_snapshot, ImportOptions,
+    export_snapshot, import_snapshot, recover_incomplete_journals, rollback_import,
+    verify_snapshot, ImportJournalState, ImportOptions,
 };
 use rusqlite::Connection;
 use std::fs;
@@ -823,4 +828,380 @@ fn test_deleted_local_project_not_resurrected_and_account_isolation() {
         pixcake_core::db::lookup_path_field_kind("cloud_preset_record_v2", "paletteJsonPath"),
         Some("attachment")
     );
+}
+
+#[test]
+fn test_unc_paths_and_macos_case_insensitive_translation() {
+    assert!(is_windows_unc_path(r"\\NAS01\Photos\2026\a.jpg"));
+    assert!(is_windows_unc_path("//NAS01/Photos"));
+    assert!(is_windows_abs_path(r"\\NAS01\Photos\a.jpg"));
+    assert!(!is_mac_abs_path("//NAS01/Photos/a.jpg"));
+    assert!(is_mac_abs_path("/Volumes/Photos/a.jpg"));
+
+    assert_eq!(
+        normalize_windows_path(r"\\NAS01\Photos\2026\"),
+        "//NAS01/Photos/2026"
+    );
+    assert_eq!(normalize_windows_path(r"\\NAS01\Photos\"), "//NAS01/Photos");
+    assert_eq!(
+        parent_dir_string("//NAS01/Photos/2026/a.jpg").as_deref(),
+        Some("//NAS01/Photos/2026")
+    );
+    assert_eq!(parent_dir_string("//NAS01/Photos"), None);
+    assert_eq!(
+        extract_drive_or_volume_prefix(r"\\NAS01\Photos\Shoot\img.jpg").as_deref(),
+        Some("//NAS01/Photos")
+    );
+
+    let rules = vec![PathMappingRule {
+        id: "unc-1".into(),
+        label: "NAS".into(),
+        windows_prefix: r"\\NAS01\Photos".into(),
+        mac_prefix: "/Volumes/NasPhotos".into(),
+    }];
+    assert_eq!(
+        translate_path(r"\\nas01\photos\2026\IMG_01.ARW", TargetOs::MacOs, &rules).as_deref(),
+        Some("/Volumes/NasPhotos/2026/IMG_01.ARW")
+    );
+    assert_eq!(
+        translate_path("/volumes/nasphotos/2026/IMG_01.ARW", TargetOs::Windows, &rules).as_deref(),
+        Some("//NAS01/Photos/2026/IMG_01.ARW")
+    );
+    assert!(is_prefix_mapped("//NAS01/Photos", TargetOs::MacOs, &rules));
+    assert!(is_prefix_mapped(
+        "/volumes/nasphotos",
+        TargetOs::Windows,
+        &rules
+    ));
+}
+
+#[test]
+fn test_mutate_hub_config_preserves_concurrent_changes() {
+    let tmp = TempDir::new().unwrap();
+    let hub_dir = tmp.path().join("hub");
+    fs::create_dir_all(&hub_dir).unwrap();
+
+    let mut initial = HubConfig::default();
+    initial.set_project_auto_sync_for("user_10", 1001, true);
+    save_hub_config(&hub_dir, &initial).unwrap();
+
+    let updated = mutate_hub_config(&hub_dir, |cfg| {
+        cfg.mappings.push(PathMappingRule {
+            id: "r1".into(),
+            label: "Shared".into(),
+            windows_prefix: "V:/".into(),
+            mac_prefix: "/Volumes/Shared".into(),
+        });
+        Ok(())
+    })
+    .unwrap();
+
+    assert!(updated.is_project_auto_sync_for("user_10", 1001));
+    assert_eq!(updated.mappings.len(), 1);
+    let reloaded = load_hub_config(&hub_dir).unwrap();
+    assert!(reloaded.is_project_auto_sync_for("user_10", 1001));
+    assert_eq!(reloaded.mappings.len(), 1);
+}
+
+#[test]
+fn test_fingerprint_covers_sub_thumbnail_and_auxiliary_db() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let data_dir = root.join("data");
+    let account = "user_31";
+    let pid = 3101i64;
+    let idx_db = data_dir.join(format!("db/{account}/db/personal/user-base.db"));
+    create_user_base(&idx_db, false);
+    {
+        let conn = Connection::open(&idx_db).unwrap();
+        conn.execute(
+            "INSERT INTO project (id, userId, name, type, path, update_time, created_time, disable, cloudProjectType, thumbnailCount, editedCount)
+             VALUES (?1, 31, 'AuxFp', 1, 'V:/a.jpg', 1000, 1000, 0, -1, 1, 0)",
+            rusqlite::params![pid],
+        )
+        .unwrap();
+    }
+    let proj_dir = data_dir.join(format!("db/{account}/project_{pid}"));
+    let proj_db = proj_dir.join("project.db");
+    create_project_db(&proj_db, pid, 31, "V:/a.jpg", "", "", 0);
+    {
+        let conn = Connection::open(&proj_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sub_thumbnail (id INTEGER PRIMARY KEY, uuid TEXT, thumbnailId INTEGER, originalImagePath TEXT, starLevel INTEGER);
+             INSERT INTO sub_thumbnail VALUES (1, 'sub-1', 1, 'V:/a.jpg', 1);",
+        )
+        .unwrap();
+    }
+    let craft_db = proj_dir.join("craft.db");
+    {
+        let conn = Connection::open(&craft_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE craft_item (id INTEGER PRIMARY KEY, maskState TEXT, cachePath TEXT);
+             INSERT INTO craft_item VALUES (1, 'v1', 'V:/cache/1.bin');",
+        )
+        .unwrap();
+    }
+
+    let entry = list_local_projects(&data_dir).unwrap().remove(0);
+    let fp1 = compute_project_fingerprint(&entry).unwrap();
+
+    // Changing only cachePath (OS-specific path column) in craft.db keeps cross-OS fingerprint identical
+    {
+        let conn = Connection::open(&craft_db).unwrap();
+        conn.execute(
+            "UPDATE craft_item SET cachePath = '/Volumes/Data/cache/1.bin' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    }
+    let fp_after_path_rewrite = compute_project_fingerprint(&entry).unwrap();
+    assert_eq!(fp1, fp_after_path_rewrite);
+
+    // Changing sub_thumbnail starLevel must change fingerprint
+    {
+        let conn = Connection::open(&proj_db).unwrap();
+        conn.execute("UPDATE sub_thumbnail SET starLevel = 5 WHERE id = 1", [])
+            .unwrap();
+    }
+    let fp2 = compute_project_fingerprint(&entry).unwrap();
+    assert_ne!(fp1, fp2);
+
+    // Changing craft_item.maskState in auxiliary craft.db must change fingerprint
+    {
+        let conn = Connection::open(&craft_db).unwrap();
+        conn.execute("UPDATE craft_item SET maskState = 'v2' WHERE id = 1", [])
+            .unwrap();
+    }
+    let fp3 = compute_project_fingerprint(&entry).unwrap();
+    assert_ne!(fp2, fp3);
+}
+
+#[test]
+fn test_incomplete_journal_crash_recovery_and_directory_swap() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let data_dir = root.join("data");
+    let journal_root = root.join("backups");
+    let journal_dir = journal_root.join("crash-journal-1");
+    fs::create_dir_all(&journal_dir).unwrap();
+
+    let account = "user_66";
+    let pid = 6601i64;
+    let idx_db = data_dir.join(format!("db/{account}/db/personal/user-base.db"));
+    create_user_base(&idx_db, false);
+    let idx_backup = journal_dir.join("user-base.backup.db");
+    fs::copy(&idx_db, &idx_backup).unwrap();
+
+    let project_db_dir = data_dir.join(format!("db/{account}/project_{pid}"));
+    let pending_old_proj = data_dir
+        .join(format!("db/{account}"))
+        .join(format!(".pixcake-old-project-{pid}-deadbeef"));
+    fs::create_dir_all(&pending_old_proj).unwrap();
+    fs::write(pending_old_proj.join("marker.txt"), b"original-data").unwrap();
+    // Simulate interrupted publish where staged dir replaced live dir before index registration
+    fs::create_dir_all(&project_db_dir).unwrap();
+    fs::write(project_db_dir.join("marker.txt"), b"partial-new-data").unwrap();
+
+    let workspace_project_dir = data_dir.join(format!("project/{account}/{pid}"));
+    let state = ImportJournalState {
+        status: "publishing".into(),
+        mode: "update".into(),
+        created_utc: chrono::Utc::now().to_rfc3339(),
+        committed_utc: None,
+        rolled_back_utc: None,
+        snapshot: root.join("snap"),
+        project_id: pid,
+        project_name: "CrashRecover".into(),
+        account: account.into(),
+        index_db: idx_db,
+        index_backup: idx_backup,
+        project_db_dir: project_db_dir.clone(),
+        workspace_project_dir,
+        old_project_db_backup: None,
+        old_workspace_backup: None,
+        pending_old_project_dir: Some(pending_old_proj.clone()),
+        pending_old_workspace_dir: None,
+        created_project_dir: true,
+        created_workspace_dir: false,
+        replaced_project_dir: true,
+        replaced_workspace_dir: false,
+        registered_in_index: false,
+        error: None,
+    };
+    atomic_write_json(&journal_dir.join("state.json"), &state).unwrap();
+
+    let recovered = recover_incomplete_journals(&[journal_root], true);
+    assert_eq!(recovered.len(), 1);
+    let restored_state = recovered[0].1.as_ref().unwrap();
+    assert_eq!(restored_state.status, "rolled_back");
+    assert!(!pending_old_proj.exists());
+    assert_eq!(
+        fs::read_to_string(project_db_dir.join("marker.txt")).unwrap(),
+        "original-data"
+    );
+}
+
+#[test]
+fn test_restore_historical_revision_disables_auto_sync() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let photo = root.join("photos/hist.jpg");
+    fs::create_dir_all(photo.parent().unwrap()).unwrap();
+    fs::write(&photo, b"jpg").unwrap();
+
+    let app_dir = root.join("app");
+    let data_dir = root.join("data");
+    let hub_dir = root.join("hub");
+    fs::create_dir_all(app_dir.join("portable")).unwrap();
+    fs::create_dir_all(&hub_dir).unwrap();
+
+    let account = "user_52";
+    let pid = 5201i64;
+    let idx_db = data_dir.join(format!("db/{account}/db/personal/user-base.db"));
+    create_user_base(&idx_db, false);
+    let ori_str = photo.to_string_lossy().replace('\\', "/");
+    {
+        let conn = Connection::open(&idx_db).unwrap();
+        conn.execute(
+            "INSERT INTO project (id, userId, name, type, path, update_time, created_time, disable, cloudProjectType, thumbnailCount, editedCount)
+             VALUES (?1, 52, 'HistGuard', 1, ?2, 1000, 1000, 0, -1, 1, 0)",
+            rusqlite::params![pid, ori_str],
+        )
+        .unwrap();
+    }
+    let proj_db = data_dir.join(format!("db/{account}/project_{pid}/project.db"));
+    create_project_db(&proj_db, pid, 52, &ori_str, "", "", 1);
+
+    let paths = detect_runtime_paths(Some(&app_dir));
+    let local_cfg = LocalConfig {
+        pixcake_data_dir: data_dir.to_string_lossy().into_owned(),
+        sync_hub_dir: hub_dir.to_string_lossy().into_owned(),
+        ..LocalConfig::default()
+    };
+    let mut hub_cfg = HubConfig::default();
+    hub_cfg.set_project_auto_sync_for(account, pid, true);
+    save_local_config(&paths, &local_cfg).unwrap();
+    save_hub_config(&hub_dir, &hub_cfg).unwrap();
+
+    let head1 = push_project_to_hub(&paths, &local_cfg, &hub_cfg, account, pid, false).unwrap();
+    {
+        let conn = Connection::open(&proj_db).unwrap();
+        conn.execute("UPDATE thumbnail SET starLevel = 5", []).unwrap();
+    }
+    let head2 = push_project_to_hub(&paths, &local_cfg, &hub_cfg, account, pid, false).unwrap();
+
+    // Restoring historical rev1 must disable auto_sync so daemon does not immediately overwrite it
+    let (outcome, disabled_auto) = restore_project_revision_and_sync_state(
+        &paths,
+        &local_cfg,
+        &mut hub_cfg,
+        account,
+        pid,
+        &head1.rev_id,
+        false,
+        true,
+    )
+    .unwrap();
+    assert!(outcome.applied);
+    assert!(disabled_auto);
+    assert!(!hub_cfg.is_project_auto_sync_for(account, pid));
+    assert!(!load_hub_config(&hub_dir)
+        .unwrap()
+        .is_project_auto_sync_for(account, pid));
+
+    let svc = SyncEngineService::new(paths.clone());
+    let _ = svc.run_sync_cycle_with_trigger(SyncTrigger::Periodic).unwrap();
+    {
+        let conn = Connection::open(&proj_db).unwrap();
+        let star: i64 = conn
+            .query_row("SELECT starLevel FROM thumbnail LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(star, 1);
+    }
+
+    // Re-enable auto_sync and restore HEAD (head2) -> must NOT disable auto_sync
+    mutate_hub_config(&hub_dir, |cfg| {
+        cfg.set_project_auto_sync_for(account, pid, true);
+        Ok(())
+    })
+    .unwrap();
+    hub_cfg = load_hub_config(&hub_dir).unwrap();
+    let (_, disabled_on_head) = restore_project_revision_and_sync_state(
+        &paths,
+        &local_cfg,
+        &mut hub_cfg,
+        account,
+        pid,
+        &head2.rev_id,
+        false,
+        true,
+    )
+    .unwrap();
+    assert!(!disabled_on_head);
+    assert!(hub_cfg.is_project_auto_sync_for(account, pid));
+}
+
+#[test]
+fn test_auto_on_exit_trigger_and_backoff_recovery() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let photo = root.join("photos/exit.jpg");
+    fs::create_dir_all(photo.parent().unwrap()).unwrap();
+    fs::write(&photo, b"jpg").unwrap();
+
+    let app_dir = root.join("app");
+    let data_dir = root.join("data");
+    let hub_dir = root.join("hub");
+    fs::create_dir_all(app_dir.join("portable")).unwrap();
+    fs::create_dir_all(&hub_dir).unwrap();
+
+    let account = "user_81";
+    let pid = 8101i64;
+    let idx_db = data_dir.join(format!("db/{account}/db/personal/user-base.db"));
+    create_user_base(&idx_db, false);
+    let ori_str = photo.to_string_lossy().replace('\\', "/");
+    {
+        let conn = Connection::open(&idx_db).unwrap();
+        conn.execute(
+            "INSERT INTO project (id, userId, name, type, path, update_time, created_time, disable, cloudProjectType, thumbnailCount, editedCount)
+             VALUES (?1, 81, 'AutoExitProj', 1, ?2, 1000, 1000, 0, -1, 1, 0)",
+            rusqlite::params![pid, ori_str],
+        )
+        .unwrap();
+    }
+    create_project_db(
+        &data_dir.join(format!("db/{account}/project_{pid}/project.db")),
+        pid,
+        81,
+        &ori_str,
+        "",
+        "",
+        2,
+    );
+
+    let paths = detect_runtime_paths(Some(&app_dir));
+    let local_cfg = LocalConfig {
+        pixcake_data_dir: data_dir.to_string_lossy().into_owned(),
+        sync_hub_dir: hub_dir.to_string_lossy().into_owned(),
+        sync_policy: SyncPolicy::AutoOnExit,
+        ..LocalConfig::default()
+    };
+    let mut hub_cfg = HubConfig::default();
+    hub_cfg.set_project_auto_sync_for(account, pid, true);
+    save_local_config(&paths, &local_cfg).unwrap();
+    save_hub_config(&hub_dir, &hub_cfg).unwrap();
+
+    let svc = SyncEngineService::new(paths.clone());
+
+    // Periodic tick under AutoOnExit must NOT push
+    let snap_periodic = svc
+        .run_sync_cycle_with_trigger(SyncTrigger::Periodic)
+        .unwrap();
+    assert_eq!(snap_periodic.projects[0].status, SyncStatus::LocalOnly);
+
+    // Explicit PixCakeExited trigger must push immediately even if daemon never saw running=true
+    let snap_exited = svc
+        .run_sync_cycle_with_trigger(SyncTrigger::PixCakeExited)
+        .unwrap();
+    assert_eq!(snap_exited.projects[0].status, SyncStatus::Synced);
 }

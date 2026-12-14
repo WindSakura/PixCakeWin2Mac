@@ -127,6 +127,10 @@ pub struct ImportJournalState {
     pub workspace_project_dir: PathBuf,
     pub old_project_db_backup: Option<PathBuf>,
     pub old_workspace_backup: Option<PathBuf>,
+    #[serde(default)]
+    pub pending_old_project_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub pending_old_workspace_dir: Option<PathBuf>,
     pub created_project_dir: bool,
     pub created_workspace_dir: bool,
     pub replaced_project_dir: bool,
@@ -1219,6 +1223,8 @@ pub fn import_snapshot(
         workspace_project_dir: workspace_project_dir.clone(),
         old_project_db_backup: None,
         old_workspace_backup: None,
+        pending_old_project_dir: None,
+        pending_old_workspace_dir: None,
         created_project_dir: false,
         created_workspace_dir: false,
         replaced_project_dir: false,
@@ -1370,13 +1376,22 @@ pub fn import_snapshot(
             crate::process::ensure_pixcake_closed()?;
         }
 
-        // 3. Publish directories atomically
+        // 3. Publish directories atomically by parking replaced dirs in-place before swapping
         state.status = "publishing".into();
         atomic_write_json(&state_file, &state)?;
 
         if is_update && project_db_dir.exists() {
-            fs::remove_dir_all(&project_db_dir)?;
+            reject_symlink(&project_db_dir)?;
+            let parent = project_db_dir
+                .parent()
+                .ok_or_else(|| anyhow!("项目目录缺少父目录：{}", project_db_dir.display()))?;
+            let uuid8 = &Uuid::new_v4().simple().to_string()[..8];
+            let pending_old_proj =
+                parent.join(format!(".pixcake-old-project-{project_id}-{uuid8}"));
+            fs::rename(&project_db_dir, &pending_old_proj)?;
+            state.pending_old_project_dir = Some(pending_old_proj);
             state.replaced_project_dir = true;
+            atomic_write_json(&state_file, &state)?;
         } else if project_db_dir.exists() || project_db_dir.is_symlink() {
             return Err(anyhow!("项目目录已存在：{}", project_db_dir.display()));
         }
@@ -1385,8 +1400,16 @@ pub fn import_snapshot(
         atomic_write_json(&state_file, &state)?;
 
         if is_update && workspace_project_dir.exists() {
-            fs::remove_dir_all(&workspace_project_dir)?;
+            reject_symlink(&workspace_project_dir)?;
+            let parent = workspace_project_dir
+                .parent()
+                .ok_or_else(|| anyhow!("工作区目录缺少父目录：{}", workspace_project_dir.display()))?;
+            let uuid8 = &Uuid::new_v4().simple().to_string()[..8];
+            let pending_old_ws = parent.join(format!(".pixcake-old-ws-{project_id}-{uuid8}"));
+            fs::rename(&workspace_project_dir, &pending_old_ws)?;
+            state.pending_old_workspace_dir = Some(pending_old_ws);
             state.replaced_workspace_dir = true;
+            atomic_write_json(&state_file, &state)?;
         } else if workspace_project_dir.exists() || workspace_project_dir.is_symlink() {
             return Err(anyhow!(
                 "工作区目录已存在：{}",
@@ -1438,6 +1461,24 @@ pub fn import_snapshot(
         state.status = "committed".into();
         state.committed_utc = Some(chrono::Utc::now().to_rfc3339());
         atomic_write_json(&state_file, &state)?;
+
+        // Clean up parked old directories after commit; never fail an already-committed import.
+        let mut pending_cleared = false;
+        if let Some(old_proj) = state.pending_old_project_dir.take() {
+            if old_proj.exists() && !old_proj.is_symlink() {
+                let _ = fs::remove_dir_all(&old_proj);
+            }
+            pending_cleared = true;
+        }
+        if let Some(old_ws) = state.pending_old_workspace_dir.take() {
+            if old_ws.exists() && !old_ws.is_symlink() {
+                let _ = fs::remove_dir_all(&old_ws);
+            }
+            pending_cleared = true;
+        }
+        if pending_cleared {
+            let _ = atomic_write_json(&state_file, &state);
+        }
 
         Ok((ext_upd, par_upd))
     })();
@@ -1520,35 +1561,76 @@ pub fn rollback_import(journal_dir: &Path, skip_process_check: bool) -> Result<I
     }
 
     // 2. Clean up newly created dirs & restore old dirs if this was an update
-    if state.created_project_dir && state.project_db_dir.exists() && !state.project_db_dir.is_symlink() {
-        fs::remove_dir_all(&state.project_db_dir)?;
-    }
-    if state.replaced_project_dir {
-        if let Some(old_bak) = &state.old_project_db_backup {
-            if old_bak.is_dir() && !state.project_db_dir.exists() {
-                copy_dir_recursive(old_bak, &state.project_db_dir)?;
-            }
-        }
-    }
-
-    if state.created_workspace_dir
-        && state.workspace_project_dir.exists()
-        && !state.workspace_project_dir.is_symlink()
-    {
-        fs::remove_dir_all(&state.workspace_project_dir)?;
-    }
-    if state.replaced_workspace_dir {
-        if let Some(old_ws) = &state.old_workspace_backup {
-            if old_ws.is_dir() && !state.workspace_project_dir.exists() {
-                copy_dir_recursive(old_ws, &state.workspace_project_dir)?;
-            }
-        }
-    }
+    restore_replaced_dir(
+        &state.project_db_dir,
+        state.created_project_dir,
+        state.replaced_project_dir,
+        &mut state.pending_old_project_dir,
+        state.old_project_db_backup.as_deref(),
+    )?;
+    restore_replaced_dir(
+        &state.workspace_project_dir,
+        state.created_workspace_dir,
+        state.replaced_workspace_dir,
+        &mut state.pending_old_workspace_dir,
+        state.old_workspace_backup.as_deref(),
+    )?;
 
     state.status = "rolled_back".into();
     state.rolled_back_utc = Some(chrono::Utc::now().to_rfc3339());
     atomic_write_json(&state_file, &state)?;
     Ok(state)
+}
+
+fn restore_replaced_dir(
+    target_dir: &Path,
+    created_new: bool,
+    replaced_old: bool,
+    pending_old: &mut Option<PathBuf>,
+    backup_dir: Option<&Path>,
+) -> Result<()> {
+    let has_pending = pending_old
+        .as_ref()
+        .map(|p| p.is_dir() && !p.is_symlink())
+        .unwrap_or(false);
+    if (created_new || has_pending) && target_dir.exists() && !target_dir.is_symlink() {
+        fs::remove_dir_all(target_dir)?;
+    }
+    if replaced_old || has_pending {
+        let mut restored = false;
+        if let Some(pending) = pending_old.as_ref() {
+            if pending.is_dir() && !pending.is_symlink() && !target_dir.exists() {
+                if fs::rename(pending, target_dir).is_err() {
+                    copy_dir_recursive(pending, target_dir)?;
+                    let _ = fs::remove_dir_all(pending);
+                }
+                restored = true;
+            }
+        }
+        if !restored {
+            if let Some(old_bak) = backup_dir {
+                if old_bak.is_dir() && !target_dir.exists() {
+                    copy_dir_recursive(old_bak, target_dir)?;
+                }
+            }
+        }
+    }
+    *pending_old = None;
+    Ok(())
+}
+
+pub fn recover_incomplete_journals(
+    journal_roots: &[PathBuf],
+    skip_process_check: bool,
+) -> Vec<(PathBuf, Result<ImportJournalState>)> {
+    list_backups(journal_roots)
+        .into_iter()
+        .filter(|bak| bak.state.status == "publishing" || bak.state.status == "registering")
+        .map(|bak| {
+            let res = rollback_import(&bak.journal_dir, skip_process_check);
+            (bak.journal_dir, res)
+        })
+        .collect()
 }
 
 pub fn list_backups(journal_roots: &[PathBuf]) -> Vec<BackupSummary> {

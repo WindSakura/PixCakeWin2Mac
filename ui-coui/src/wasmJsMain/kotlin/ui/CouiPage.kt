@@ -132,7 +132,7 @@ fun CouiPageScaffold(
                 title = title,
                 scrollBehavior = scrollBehavior,
                 backdrop = null,
-                modifier = if (isMacOs) Modifier.padding(top = 24.dp) else Modifier,
+                modifier = if (isMacOs) Modifier.padding(top = 28.dp) else Modifier,
                 subtitle = subtitle,
                 onBack = onBack,
                 navigationIcon = navigationIcon,
@@ -192,6 +192,7 @@ fun CouiPage(
     navigationIcon: (@Composable () -> Unit)? = null,
     topBarStyle: CouiTopBarStyle = CouiTopBarStyle.Large,
     wide: Boolean = false,
+    maxContentWidth: Dp = 780.dp,
     actions: @Composable RowScope.() -> Unit = {},
     snackbarHostState: SnackbarHostState? = null,
     listState: LazyListState = rememberLazyListState(),
@@ -215,7 +216,7 @@ fun CouiPage(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
-                    .widthIn(max = 780.dp)
+                    .widthIn(max = maxContentWidth)
                     .couiPageScroll(scope),
                 contentPadding = scope.contentPadding,
                 flingBehavior = rememberCOUIFlingBehavior(),

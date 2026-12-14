@@ -17,6 +17,14 @@
     @media (prefers-color-scheme: dark) {
       html, body { background: #000000; color: #FFFFFF; }
     }
+    html[data-theme="light"], html[data-theme="light"] body {
+      background: #F0F1F2;
+      color: #000000;
+    }
+    html[data-theme="dark"], html[data-theme="dark"] body {
+      background: #000000;
+      color: #FFFFFF;
+    }
     #composeApp {
       width: 100%;
       height: 100%;
@@ -28,7 +36,7 @@
       top: 0;
       left: 78px;
       right: 16px;
-      height: 28px;
+      height: 24px;
       z-index: 25;
       display: none;
       -webkit-app-region: drag;
@@ -59,6 +67,14 @@
     }
     @keyframes spin { to { transform: rotate(360deg); } }
   </style>
+  <script>
+    try {
+      const savedTheme = window.localStorage && window.localStorage.getItem('pixcake_sync_theme_mode');
+      if (savedTheme === 'light' || savedTheme === 'dark') {
+        document.documentElement.dataset.theme = savedTheme;
+      }
+    } catch (_) {}
+  </script>
   <script>
     window.__pixcakeBridge = {
       hasTauri() {
@@ -97,10 +113,72 @@
       },
       setPref(key, value) {
         try {
+          const strVal = String(value);
           if (window.localStorage) {
-            window.localStorage.setItem('pixcake_sync_' + key, String(value));
+            window.localStorage.setItem('pixcake_sync_' + key, strVal);
+          }
+          if (key === 'theme_mode') {
+            if (strVal === 'light' || strVal === 'dark') {
+              document.documentElement.dataset.theme = strVal;
+            } else {
+              delete document.documentElement.dataset.theme;
+            }
           }
         } catch (_) {}
+      },
+      _pad2(n) {
+        return String(n).padStart(2, '0');
+      },
+      _formatDateLocal(d) {
+        return d.getFullYear() + '-' +
+          this._pad2(d.getMonth() + 1) + '-' +
+          this._pad2(d.getDate()) + ' ' +
+          this._pad2(d.getHours()) + ':' +
+          this._pad2(d.getMinutes()) + ':' +
+          this._pad2(d.getSeconds());
+      },
+      formatUtcLocal(utcStr) {
+        if (!utcStr) return '';
+        const raw = String(utcStr);
+        const d = new Date(raw);
+        if (Number.isNaN(d.getTime())) {
+          return raw.slice(0, 19).replace('T', ' ');
+        }
+        return this._formatDateLocal(d);
+      },
+      formatEpochMsLocal(ms) {
+        const num = Number(ms);
+        if (!Number.isFinite(num) || num <= 0) return '';
+        const d = new Date(num);
+        if (Number.isNaN(d.getTime())) return '';
+        return this._formatDateLocal(d);
+      },
+      formatRelativeTime(utcOrMs) {
+        if (!utcOrMs) return '';
+        const raw = String(utcOrMs).trim();
+        if (!raw) return '';
+        let d;
+        if (/^\d+$/.test(raw)) {
+          const num = Number(raw);
+          if (!Number.isFinite(num) || num <= 0) return '';
+          d = new Date(num);
+        } else {
+          d = new Date(raw);
+        }
+        if (Number.isNaN(d.getTime())) {
+          return raw.slice(0, 19).replace('T', ' ');
+        }
+        const diffSec = Math.floor((Date.now() - d.getTime()) / 1000);
+        if (diffSec >= -60 && diffSec < 60) return '刚刚';
+        if (diffSec >= 60 && diffSec < 3600) return Math.floor(diffSec / 60) + ' 分钟前';
+        if (diffSec >= 3600 && diffSec < 86400) return Math.floor(diffSec / 3600) + ' 小时前';
+        if (diffSec >= 86400 && diffSec < 86400 * 30) return Math.floor(diffSec / 86400) + ' 天前';
+        const nowYear = new Date().getFullYear();
+        if (d.getFullYear() === nowYear) {
+          return this._pad2(d.getMonth() + 1) + '-' + this._pad2(d.getDate()) + ' ' +
+            this._pad2(d.getHours()) + ':' + this._pad2(d.getMinutes());
+        }
+        return d.getFullYear() + '-' + this._pad2(d.getMonth() + 1) + '-' + this._pad2(d.getDate());
       },
       async copyText(text) {
         try {
@@ -329,6 +407,14 @@
           } else if (mod && key === 'w') {
             e.preventDefault();
             try { onAction('hide_window'); } catch (_) {}
+          } else if (mod && key === 'a') {
+            const ae = document.activeElement;
+            const tag = ae && ae.tagName ? ae.tagName.toUpperCase() : '';
+            const editable = !!(ae && (tag === 'INPUT' || tag === 'TEXTAREA' || ae.isContentEditable));
+            if (!editable) {
+              e.preventDefault();
+              try { onAction('select_all'); } catch (_) {}
+            }
           } else if (key === 'escape') {
             try { onAction('escape'); } catch (_) {}
           }

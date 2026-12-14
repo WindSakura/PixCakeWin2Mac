@@ -38,6 +38,8 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -113,9 +115,25 @@ internal val ACTIONABLE_CARD_STATUSES = setOf(
     SyncStatusCode.MISSING_LOCAL_DB,
 )
 
+private const val MAX_COVER_CACHE_SIZE = 240
 private val coverBitmapCache = LinkedHashMap<String, ImageBitmap>()
 private val coverFailedPaths = HashSet<String>()
 private val coverLoadSemaphore = Semaphore(3)
+
+private fun getCoverFromCache(key: String): ImageBitmap? {
+    val hit = coverBitmapCache.remove(key) ?: return null
+    coverBitmapCache[key] = hit
+    return hit
+}
+
+private fun putCoverInCache(key: String, bitmap: ImageBitmap) {
+    coverBitmapCache.remove(key)
+    while (coverBitmapCache.size >= MAX_COVER_CACHE_SIZE) {
+        val oldest = coverBitmapCache.keys.firstOrNull() ?: break
+        coverBitmapCache.remove(oldest)
+    }
+    coverBitmapCache[key] = bitmap
+}
 
 internal fun clearCoverFailedCache() {
     coverFailedPaths.clear()
@@ -147,14 +165,56 @@ internal fun coverFallbackLabel(name: String, projectId: Long): String {
     }
 }
 
+internal fun isWindowsUncPrefix(raw: String): Boolean {
+    val trimmed = raw.trim()
+    if (!trimmed.startsWith("\\\\") && !trimmed.startsWith("//")) return false
+    val normalized = trimmed.replace('\\', '/')
+    if (normalized.startsWith("///")) return false
+    val parts = normalized.substring(2).trimEnd('/').split('/')
+    return parts.size >= 2 && parts[0].isNotBlank() && parts[1].isNotBlank()
+}
+
 internal fun isValidWindowsPrefix(raw: String): Boolean {
+    if (isWindowsUncPrefix(raw)) return true
     val s = raw.trim().replace('\\', '/')
     return s.length >= 2 && s[0].isLetter() && s[1] == ':' && (s.length == 2 || s[2] == '/')
+}
+
+internal fun looksLikeWindowsPrefix(raw: String): Boolean {
+    val s = raw.trim()
+    if (s.length >= 2 && s[0].isLetter() && s[1] == ':') return true
+    if (isWindowsUncPrefix(s)) return true
+    return s.startsWith("\\\\")
 }
 
 internal fun isValidMacPrefix(raw: String): Boolean {
     val s = raw.trim()
     return s.startsWith("/") && s.length > 1
+}
+
+internal fun formatLocalTime(utc: String?): String {
+    val raw = utc?.trim().orEmpty()
+    if (raw.isEmpty()) return ""
+    return TauriBridge.formatUtcLocal(raw)
+}
+
+internal fun formatLocalTimeMs(ms: Long): String {
+    if (ms <= 0L) return ""
+    return TauriBridge.formatEpochMsLocal(ms)
+}
+
+internal fun formatRelativeLocalTime(utc: String?): String {
+    val raw = utc?.trim().orEmpty()
+    if (raw.isEmpty()) return ""
+    return TauriBridge.formatRelativeTime(raw)
+}
+
+@Composable
+internal fun isUltraWideWindow(): Boolean {
+    val size = LocalWindowInfo.current.containerSize
+    return with(LocalDensity.current) {
+        size.width.toDp() >= 960.dp
+    }
 }
 
 @Composable
@@ -163,24 +223,38 @@ internal fun ProjectCoverThumb(
     name: String,
     projectId: Long,
     size: Dp,
+    cacheVersion: String = "",
     isScrolling: () -> Boolean = { false },
 ) {
     val colors = COUITheme.colorScheme
-    var bitmap by remember(coverPath) { mutableStateOf(coverPath?.let { coverBitmapCache[it] }) }
+    val cacheKey = remember(coverPath, cacheVersion) {
+        if (coverPath.isNullOrBlank()) {
+            null
+        } else if (cacheVersion.isEmpty()) {
+            coverPath
+        } else {
+            "$coverPath|$cacheVersion"
+        }
+    }
+    var bitmap by remember(cacheKey) { mutableStateOf(cacheKey?.let { getCoverFromCache(it) }) }
 
-    LaunchedEffect(coverPath) {
-        if (coverPath.isNullOrBlank() || bitmap != null || coverPath in coverFailedPaths) {
+    LaunchedEffect(cacheKey) {
+        if (coverPath.isNullOrBlank() || cacheKey == null || bitmap != null || cacheKey in coverFailedPaths) {
             return@LaunchedEffect
         }
         if (isScrolling()) {
             snapshotFlow { isScrolling() }.first { !it }
             delay(32)
         }
-        coverBitmapCache[coverPath]?.let {
+        getCoverFromCache(cacheKey)?.let {
             bitmap = it
             return@LaunchedEffect
         }
         coverLoadSemaphore.withPermit {
+            getCoverFromCache(cacheKey)?.let {
+                bitmap = it
+                return@withPermit
+            }
             if (isScrolling()) {
                 snapshotFlow { isScrolling() }.first { !it }
             }
@@ -195,14 +269,10 @@ internal fun ProjectCoverThumb(
                 null
             }
             if (decoded != null) {
-                if (coverBitmapCache.size >= 240) {
-                    val oldest = coverBitmapCache.keys.firstOrNull()
-                    if (oldest != null) coverBitmapCache.remove(oldest)
-                }
-                coverBitmapCache[coverPath] = decoded
+                putCoverInCache(cacheKey, decoded)
                 bitmap = decoded
             } else {
-                coverFailedPaths.add(coverPath)
+                coverFailedPaths.add(cacheKey)
             }
         }
     }
@@ -252,7 +322,24 @@ internal fun SyncProgressBanner(progress: SyncProgressEvent) {
     val actionLabel = when (progress.operation) {
         "batch_push" -> "正在批量推送"
         "batch_pull" -> "正在批量拉取"
-        else -> if (progress.phase == "pushing") "正在自动推送" else "正在自动拉取"
+        "push_project" -> "正在推送项目"
+        "pull_project" -> "正在拉取项目"
+        "resolve_conflict" -> "正在解决冲突"
+        "restore_revision" -> "正在恢复历史版本"
+        "rollback" -> "正在回滚备份"
+        else -> when (progress.phase) {
+            "pushing" -> "正在自动推送"
+            "pulling" -> "正在自动拉取"
+            "resolving" -> "正在解决冲突"
+            "restoring" -> "正在恢复历史版本"
+            "rolling_back" -> "正在回滚备份"
+            else -> "正在同步"
+        }
+    }
+    val progressLabel = if (progress.total > 1) {
+        "${progress.current} / ${progress.total} · $percent%"
+    } else {
+        "处理中…"
     }
 
     Card(
@@ -282,7 +369,7 @@ internal fun SyncProgressBanner(progress: SyncProgressEvent) {
                     modifier = Modifier.weight(1f).padding(end = 10.dp),
                 )
                 Text(
-                    text = "${progress.current} / ${progress.total} · $percent%",
+                    text = progressLabel,
                     style = COUITheme.textStyles.bodyXS,
                     fontWeight = FontWeight.SemiBold,
                     color = colors.primary,

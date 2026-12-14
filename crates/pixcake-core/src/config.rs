@@ -372,6 +372,16 @@ impl Drop for HubLockGuard {
     }
 }
 
+fn parse_lock_utc(lock_path: &Path) -> Option<chrono::DateTime<chrono::Utc>> {
+    let text = fs::read_to_string(lock_path).ok()?;
+    let token = text
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("utc="))?;
+    chrono::DateTime::parse_from_rfc3339(token)
+        .ok()
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+}
+
 pub fn acquire_hub_lock(hub_dir: &Path, name: &str, timeout: Duration) -> Result<HubLockGuard> {
     const STALE_SECS: u64 = 600;
     let locks_dir = hub_dir.join(".locks");
@@ -382,6 +392,8 @@ pub fn acquire_hub_lock(hub_dir: &Path, name: &str, timeout: Duration) -> Result
         .collect();
     let lock_path = locks_dir.join(format!("{safe_name}.lock"));
     let deadline = Instant::now() + timeout;
+    let mut first_seen_at: Option<Instant> = None;
+    let mut last_observed_sig: Option<(u64, Option<SystemTime>)> = None;
 
     loop {
         match OpenOptions::new()
@@ -401,15 +413,41 @@ pub fn acquire_hub_lock(hub_dir: &Path, name: &str, timeout: Duration) -> Result
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if let Ok(meta) = fs::metadata(&lock_path) {
-                    if let Ok(modified) = meta.modified() {
-                        if SystemTime::now()
-                            .duration_since(modified)
-                            .map(|d| d.as_secs() > STALE_SECS)
-                            .unwrap_or(false)
-                        {
-                            let _ = fs::remove_file(&lock_path);
-                            continue;
-                        }
+                    let modified = meta.modified().ok();
+                    let sig = (meta.len(), modified);
+                    let now_inst = Instant::now();
+                    if last_observed_sig != Some(sig) {
+                        last_observed_sig = Some(sig);
+                        first_seen_at = Some(now_inst);
+                    }
+
+                    let observed_stale = first_seen_at
+                        .map(|t| now_inst.duration_since(t).as_secs() > STALE_SECS)
+                        .unwrap_or(false);
+
+                    // Cross-check mtime against the lockfile's UTC timestamp so dual-OS clock skew
+                    // neither evicts active locks prematurely nor fails to evict truly stale ones.
+                    let timestamp_stale = match modified {
+                        Some(m) => match SystemTime::now().duration_since(m) {
+                            Ok(elapsed) if elapsed.as_secs() > STALE_SECS => match parse_lock_utc(&lock_path) {
+                                Some(lock_utc) => {
+                                    chrono::Utc::now()
+                                        .signed_duration_since(lock_utc)
+                                        .num_seconds()
+                                        > STALE_SECS as i64
+                                }
+                                None => true,
+                            },
+                            _ => false,
+                        },
+                        None => false,
+                    };
+
+                    if observed_stale || timestamp_stale {
+                        let _ = fs::remove_file(&lock_path);
+                        first_seen_at = None;
+                        last_observed_sig = None;
+                        continue;
                     }
                 }
                 if Instant::now() >= deadline {
@@ -432,6 +470,21 @@ pub fn save_hub_config(hub_dir: &Path, cfg: &HubConfig) -> Result<()> {
     fs::create_dir_all(hub_dir)?;
     let _lock = acquire_hub_lock(hub_dir, "hub-config", Duration::from_secs(5))?;
     atomic_write_json(&hub_dir.join("hub-config.json"), cfg)
+}
+
+pub fn mutate_hub_config<F>(hub_dir: &Path, mutator: F) -> Result<HubConfig>
+where
+    F: FnOnce(&mut HubConfig) -> Result<()>,
+{
+    if hub_dir.as_os_str().is_empty() {
+        return Err(anyhow!("同步仓目录不能为空"));
+    }
+    fs::create_dir_all(hub_dir)?;
+    let _lock = acquire_hub_lock(hub_dir, "hub-config", Duration::from_secs(5))?;
+    let mut cfg = load_hub_config(hub_dir)?;
+    mutator(&mut cfg)?;
+    atomic_write_json(&hub_dir.join("hub-config.json"), &cfg)?;
+    Ok(cfg)
 }
 
 pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {

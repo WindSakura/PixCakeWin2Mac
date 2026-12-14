@@ -77,6 +77,15 @@ private external fun jsGetPref(key: String): JsString
 @JsFun("(key, value) => window.__pixcakeBridge.setPref(key, value)")
 private external fun jsSetPref(key: String, value: String)
 
+@JsFun("(utc) => window.__pixcakeBridge.formatUtcLocal(utc)")
+private external fun jsFormatUtcLocal(utc: String): JsString
+
+@JsFun("(ms) => window.__pixcakeBridge.formatEpochMsLocal(ms)")
+private external fun jsFormatEpochMsLocal(ms: String): JsString
+
+@JsFun("(utcOrMs) => window.__pixcakeBridge.formatRelativeTime(utcOrMs)")
+private external fun jsFormatRelativeTime(utcOrMs: String): JsString
+
 @JsFun("(cb) => window.__pixcakeBridge.listenShortcuts(cb)")
 private external fun jsListenShortcuts(cb: (JsString) -> Unit): Int
 
@@ -181,6 +190,30 @@ object TauriBridge {
 
     fun setPref(key: String, value: String) {
         runCatching { jsSetPref(key, value) }
+    }
+
+    fun formatUtcLocal(utc: String): String {
+        if (utc.isBlank()) return ""
+        return runCatching { jsFormatUtcLocal(utc).toString() }
+            .getOrElse { utc.take(19).replace('T', ' ') }
+    }
+
+    fun formatEpochMsLocal(ms: Double): String {
+        if (!ms.isFinite() || ms <= 0.0) return ""
+        return runCatching { jsFormatEpochMsLocal(ms.toLong().toString()).toString() }
+            .getOrDefault("")
+    }
+
+    fun formatEpochMsLocal(ms: Long): String {
+        if (ms <= 0L) return ""
+        return runCatching { jsFormatEpochMsLocal(ms.toString()).toString() }
+            .getOrDefault("")
+    }
+
+    fun formatRelativeTime(utcOrMs: String): String {
+        if (utcOrMs.isBlank()) return ""
+        return runCatching { jsFormatRelativeTime(utcOrMs).toString() }
+            .getOrElse { utcOrMs.take(19).replace('T', ' ') }
     }
 
     suspend fun loadProjectCoverBytes(path: String): ByteArray? {

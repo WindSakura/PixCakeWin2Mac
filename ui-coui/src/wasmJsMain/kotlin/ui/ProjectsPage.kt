@@ -36,6 +36,13 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.isShiftPressed
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,10 +78,16 @@ import io.github.suqi8.coui.kmp.layout.DialogDefaults
 import io.github.suqi8.coui.kmp.overlay.OverlayDialog
 import io.github.suqi8.coui.kmp.theme.COUITheme
 import model.DaemonStatusSnapshot
+import model.HistoryRevView
 import model.ProjectDetailInfo
 import model.SyncProgressEvent
 import model.SyncStatusCode
 import model.SyncedProjectView
+
+private data class PendingRestoreRevision(
+    val project: SyncedProjectView,
+    val rev: HistoryRevView,
+)
 
 @Composable
 internal fun ProjectsPage(
@@ -82,15 +95,19 @@ internal fun ProjectsPage(
     busy: Boolean,
     syncProgress: SyncProgressEvent?,
     errorBanner: String?,
+    syncHubDir: String,
+    mappingsCount: Int,
     selectionMode: Boolean,
     selectedKeys: Set<String>,
     searchFocusTick: Int,
     escapeTick: Int,
+    selectAllTick: Int,
     listState: LazyListState,
     onOverlayOpenChanged: (Boolean) -> Unit,
-    onEnterSelection: (String?) -> Unit,
+    onEnterSelection: (initialKey: String?) -> Unit,
     onExitSelection: () -> Unit,
     onToggleSelect: (String) -> Unit,
+    onSelectKeys: (Set<String>) -> Unit,
     onToggleSelectAll: (Set<String>) -> Unit,
     onSyncNow: () -> Unit,
     onTogglePause: () -> Unit,
@@ -98,16 +115,21 @@ internal fun ProjectsPage(
     onPush: (SyncedProjectView, Boolean) -> Unit,
     onPull: (SyncedProjectView, Boolean, Boolean) -> Unit,
     onResolveConflict: (SyncedProjectView, String) -> Unit,
-    onRestoreRevision: (String, Long, String, Boolean) -> Unit,
-    onOpenFolder: (String) -> Unit,
+    onRestoreRevision: (SyncedProjectView, String, Boolean) -> Unit,
     onQuickAddMapping: (String) -> Unit,
+    onNavigateSettings: () -> Unit,
+    onOpenPath: (String) -> Unit,
     onCopyText: (String, String) -> Unit,
 ) {
     var conflictTarget by remember { mutableStateOf<SyncedProjectView?>(null) }
-    var detailTarget by remember { mutableStateOf<SyncedProjectView?>(null) }
+    var detailTargetKey by remember { mutableStateOf<Pair<String, Long>?>(null) }
     var forcePushConfirmTarget by remember { mutableStateOf<SyncedProjectView?>(null) }
+    var pendingRestoreRev by remember { mutableStateOf<PendingRestoreRevision?>(null) }
+    var pendingForceMissingPull by remember { mutableStateOf<SyncedProjectView?>(null) }
     var detailInfo by remember { mutableStateOf<ProjectDetailInfo?>(null) }
     var detailLoading by remember { mutableStateOf(false) }
+    var detailError by remember { mutableStateOf<String?>(null) }
+    var detailRetryTick by remember { mutableStateOf(0) }
     var searchQuery by remember { mutableStateOf("") }
     var activeFilter by remember { mutableStateOf(ProjectFilter.All) }
     var activeSort by remember {
@@ -117,11 +139,46 @@ internal fun ProjectsPage(
         )
     }
     var compactMode by remember { mutableStateOf(TauriBridge.getPref("compact_mode") == "1") }
+    var lastSelectedKey by remember { mutableStateOf<String?>(null) }
+    var shiftHeld by remember { mutableStateOf(false) }
     val searchFocusRequester = remember { FocusRequester() }
+    val windowInfo = LocalWindowInfo.current
     val colors = COUITheme.colorScheme
+    val ultraWide = isUltraWideWindow()
 
-    LaunchedEffect(conflictTarget, detailTarget, forcePushConfirmTarget) {
-        onOverlayOpenChanged(conflictTarget != null || detailTarget != null || forcePushConfirmTarget != null)
+    val detailTarget = remember(detailTargetKey, status.projects) {
+        detailTargetKey?.let { (acc, pid) ->
+            status.projects.firstOrNull { it.account == acc && it.projectId == pid }
+        }
+    }
+
+    LaunchedEffect(detailTargetKey, detailTarget) {
+        if (detailTargetKey != null && detailTarget == null) {
+            detailTargetKey = null
+        }
+    }
+
+    LaunchedEffect(
+        conflictTarget,
+        detailTargetKey,
+        forcePushConfirmTarget,
+        pendingRestoreRev,
+        pendingForceMissingPull,
+    ) {
+        onOverlayOpenChanged(
+            conflictTarget != null ||
+                detailTargetKey != null ||
+                forcePushConfirmTarget != null ||
+                pendingRestoreRev != null ||
+                pendingForceMissingPull != null,
+        )
+    }
+
+    LaunchedEffect(selectionMode) {
+        if (!selectionMode) {
+            lastSelectedKey = null
+            shiftHeld = false
+        }
     }
 
     LaunchedEffect(searchFocusTick) {
@@ -132,22 +189,29 @@ internal fun ProjectsPage(
 
     LaunchedEffect(escapeTick) {
         if (escapeTick > 0) {
-            forcePushConfirmTarget = null
-            conflictTarget = null
-            detailTarget = null
+            when {
+                pendingRestoreRev != null -> pendingRestoreRev = null
+                pendingForceMissingPull != null -> pendingForceMissingPull = null
+                forcePushConfirmTarget != null -> forcePushConfirmTarget = null
+                conflictTarget != null -> conflictTarget = null
+                detailTargetKey != null -> detailTargetKey = null
+            }
         }
     }
 
-    LaunchedEffect(detailTarget) {
-        val t = detailTarget
-        if (t == null) {
+    LaunchedEffect(detailTargetKey, detailRetryTick) {
+        val key = detailTargetKey
+        if (key == null) {
             detailInfo = null
+            detailError = null
             detailLoading = false
         } else {
             detailLoading = true
+            detailError = null
             detailInfo = null
-            TauriBridge.getProjectDetail(t.account, t.projectId)
+            TauriBridge.getProjectDetail(key.first, key.second)
                 .onSuccess { detailInfo = it }
+                .onFailure { detailError = it.message ?: "读取详情失败" }
             detailLoading = false
         }
     }
@@ -207,6 +271,40 @@ internal fun ProjectsPage(
         filteredProjects.mapTo(HashSet()) { projectSelectionKey(it) }
     }
     val allVisibleSelected = visibleKeys.isNotEmpty() && visibleKeys.all { it in selectedKeys }
+    val chunkedRows = remember(filteredProjects, ultraWide) {
+        if (ultraWide) filteredProjects.chunked(2) else emptyList()
+    }
+
+    LaunchedEffect(selectAllTick) {
+        if (selectAllTick > 0 && filteredProjects.isNotEmpty()) {
+            if (!selectionMode) {
+                onEnterSelection(null)
+            }
+            onSelectKeys(visibleKeys)
+        }
+    }
+
+    fun handleSelectionClick(key: String) {
+        val isShift = shiftHeld || windowInfo.keyboardModifiers.isShiftPressed
+        val anchor = lastSelectedKey
+        if (isShift && anchor != null) {
+            val anchorIdx = filteredProjects.indexOfFirst { projectSelectionKey(it) == anchor }
+            val targetIdx = filteredProjects.indexOfFirst { projectSelectionKey(it) == key }
+            if (anchorIdx >= 0 && targetIdx >= 0) {
+                val range = if (anchorIdx <= targetIdx) anchorIdx..targetIdx else targetIdx..anchorIdx
+                val rangeKeys = buildSet {
+                    for (i in range) {
+                        add(projectSelectionKey(filteredProjects[i]))
+                    }
+                }
+                onSelectKeys(selectedKeys + rangeKeys)
+                lastSelectedKey = key
+                return
+            }
+        }
+        onToggleSelect(key)
+        lastSelectedKey = key
+    }
 
     val isListScrolling = remember(listState) { { listState.isScrollInProgress } }
 
@@ -216,8 +314,23 @@ internal fun ProjectsPage(
         } else {
             "PixCake Sync"
         },
+        modifier = Modifier.onPreviewKeyEvent { event ->
+            if (event.key == Key.ShiftLeft || event.key == Key.ShiftRight) {
+                when (event.type) {
+                    KeyEventType.KeyDown -> shiftHeld = true
+                    KeyEventType.KeyUp -> shiftHeld = false
+                }
+            }
+            false
+        },
+        subtitle = if (selectionMode && status.pixcakeRunning) {
+            "像素蛋糕运行中，批量推送与拉取已禁用"
+        } else {
+            ""
+        },
         topBarStyle = CouiTopBarStyle.Small,
         wide = isWideWindow(),
+        maxContentWidth = if (ultraWide) 1120.dp else 780.dp,
         listState = listState,
         navigationIcon = if (selectionMode) {
             {
@@ -317,39 +430,38 @@ internal fun ProjectsPage(
                 backgroundModifier = blur?.backgroundModifier ?: Modifier,
                 backgroundColor = blur?.backgroundColor ?: DialogDefaults.backgroundColor(),
                 materialStroke = blur != null,
-                onDismissRequest = { detailTarget = null },
+                onDismissRequest = { detailTargetKey = null },
             ) {
                 if (detProj != null) {
                     ProjectDetailDialogBody(
                         proj = detProj,
                         detail = detailInfo,
                         loading = detailLoading,
+                        detailError = detailError,
                         currentOs = status.currentOs,
                         pixcakeRunning = status.pixcakeRunning,
                         busy = busy,
-                        onOpenFolder = onOpenFolder,
+                        onRetryDetail = { detailRetryTick += 1 },
+                        onOpenPath = onOpenPath,
                         onCopyText = onCopyText,
                         onQuickAddMapping = { pref ->
-                            detailTarget = null
+                            detailTargetKey = null
                             onQuickAddMapping(pref)
                         },
                         onPullAllowMissing = {
-                            detailTarget = null
-                            onPull(detProj, false, true)
+                            pendingForceMissingPull = detProj
                         },
                         onRequestForcePush = {
-                            detailTarget = null
                             forcePushConfirmTarget = detProj
                         },
                         onPullLatest = {
-                            detailTarget = null
+                            detailTargetKey = null
                             onPull(detProj, false, false)
                         },
-                        onRestoreRevision = { revId ->
-                            detailTarget = null
-                            onRestoreRevision(detProj.account, detProj.projectId, revId, false)
+                        onRestoreRevision = { rev ->
+                            pendingRestoreRev = PendingRestoreRevision(detProj, rev)
                         },
-                        onClose = { detailTarget = null },
+                        onClose = { detailTargetKey = null },
                     )
                 }
             }
@@ -359,7 +471,7 @@ internal fun ProjectsPage(
                 show = fpTarget != null,
                 title = "确认强制推送本机版本？",
                 summary = fpTarget?.let {
-                    "将直接以本机项目「${it.name}」(${it.projectId}) 覆盖同步仓最新版本（旧版本仍会保留在同步仓历史快照中）。"
+                    "将直接以本机项目「${it.name.ifBlank { "项目 ${it.projectId}" }}」(${it.projectId}) 覆盖同步仓最新版本（旧版本仍会保留在同步仓历史快照中）。"
                 } ?: "",
                 backgroundModifier = blur?.backgroundModifier ?: Modifier,
                 backgroundColor = blur?.backgroundColor ?: DialogDefaults.backgroundColor(),
@@ -368,14 +480,85 @@ internal fun ProjectsPage(
             ) {
                 DialogButtonBar(
                     negative = DialogButtonBarAction("取消", onClick = { forcePushConfirmTarget = null }),
-                    positive = DialogButtonBarAction(
-                        text = "确认强制推送",
-                        recommended = true,
-                        onClick = {
-                            fpTarget?.let { onPush(it, true) }
-                            forcePushConfirmTarget = null
-                        },
-                    ),
+                    positive = if (!status.pixcakeRunning && !busy) {
+                        DialogButtonBarAction(
+                            text = "确认强制推送",
+                            recommended = true,
+                            onClick = {
+                                fpTarget?.let { onPush(it, true) }
+                                forcePushConfirmTarget = null
+                                detailTargetKey = null
+                            },
+                        )
+                    } else {
+                        null
+                    },
+                )
+            }
+
+            val restoreReq = pendingRestoreRev
+            OverlayDialog(
+                show = restoreReq != null,
+                title = "确认恢复历史快照？",
+                summary = restoreReq?.let { pr ->
+                    val projLabel = pr.project.name.ifBlank { "项目 ${pr.project.projectId}" }
+                    val revTime = formatLocalTime(pr.rev.createdUtc)
+                    val revOs = formatOsLabel(pr.rev.sourceOs)
+                    "将把项目「$projLabel」(${pr.project.projectId}) 恢复至版本 ${pr.rev.revId.take(12)}（$revTime · $revOs）。\n操作前会自动创建事务备份并覆盖本机项目库与工作区；恢复历史版本后会自动暂停该项目的后台自动同步。"
+                } ?: "",
+                backgroundModifier = blur?.backgroundModifier ?: Modifier,
+                backgroundColor = blur?.backgroundColor ?: DialogDefaults.backgroundColor(),
+                materialStroke = blur != null,
+                onDismissRequest = { pendingRestoreRev = null },
+            ) {
+                DialogButtonBar(
+                    negative = DialogButtonBarAction("取消", onClick = { pendingRestoreRev = null }),
+                    positive = if (!status.pixcakeRunning && !busy) {
+                        DialogButtonBarAction(
+                            text = "确认恢复",
+                            recommended = true,
+                            onClick = {
+                                restoreReq?.let { pr ->
+                                    onRestoreRevision(pr.project, pr.rev.revId, false)
+                                }
+                                pendingRestoreRev = null
+                                detailTargetKey = null
+                            },
+                        )
+                    } else {
+                        null
+                    },
+                )
+            }
+
+            val forceMissingTarget = pendingForceMissingPull
+            OverlayDialog(
+                show = forceMissingTarget != null,
+                title = "确认忽略缺失原图并导入？",
+                summary = forceMissingTarget?.let { proj ->
+                    val projLabel = proj.name.ifBlank { "项目 ${proj.projectId}" }
+                    "项目「$projLabel」(${proj.projectId}) 存在本机未找到的原图文件。继续导入将跳过缺失原图，仅写入数据库与已就绪文件（写入前会自动生成可回滚事务备份）。"
+                } ?: "",
+                backgroundModifier = blur?.backgroundModifier ?: Modifier,
+                backgroundColor = blur?.backgroundColor ?: DialogDefaults.backgroundColor(),
+                materialStroke = blur != null,
+                onDismissRequest = { pendingForceMissingPull = null },
+            ) {
+                DialogButtonBar(
+                    negative = DialogButtonBarAction("取消", onClick = { pendingForceMissingPull = null }),
+                    positive = if (!status.pixcakeRunning && !busy) {
+                        DialogButtonBarAction(
+                            text = "确认忽略缺失导入",
+                            recommended = true,
+                            onClick = {
+                                forceMissingTarget?.let { onPull(it, false, true) }
+                                pendingForceMissingPull = null
+                                detailTargetKey = null
+                            },
+                        )
+                    } else {
+                        null
+                    },
                 )
             }
         },
@@ -392,7 +575,11 @@ internal fun ProjectsPage(
         if (status.pixcakeRunning) {
             item(key = "running_tip") {
                 TopTips(
-                    text = "像素蛋糕正在运行：为保护 SQLite 数据库安全，入库更新已自动排队，退出客户端后将立即应用。",
+                    text = if (selectionMode) {
+                        "像素蛋糕运行中，批量推送与拉取已禁用；请先退出像素蛋糕客户端后再执行批量同步。"
+                    } else {
+                        "像素蛋糕正在运行：为保护 SQLite 数据库安全，入库更新已自动排队，退出客户端后将立即应用。"
+                    },
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                 )
             }
@@ -476,7 +663,10 @@ internal fun ProjectsPage(
                             } else {
                                 formatOsLabel(status.currentOs)
                             }
-                            val timeLabel = status.lastScanUtc?.take(19)?.replace('T', ' ')?.takeLast(8)
+                            val timeLabel = status.lastScanUtc?.takeIf { it.isNotBlank() }?.let { utc ->
+                                val localFull = formatLocalTime(utc)
+                                localFull.substringAfter(' ', localFull)
+                            }
                             val metaText = if (!timeLabel.isNullOrBlank()) "$envLabel · $timeLabel" else envLabel
                             Text(
                                 text = metaText,
@@ -779,14 +969,107 @@ internal fun ProjectsPage(
 
         if (status.projects.isEmpty()) {
             item(key = "empty_projects") {
-                Card(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp)) {
-                    EmptyState(
-                        title = "暂无可同步的本地项目",
-                        subtitle = "请前往「设置」确认像素蛋糕数据目录与 Sync Hub 同步仓路径",
-                        actionText = "立即刷新",
-                        onActionClick = onSyncNow,
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 28.dp),
-                    )
+                val missingHub = syncHubDir.isBlank()
+                val missingMappings = mappingsCount == 0
+                if (missingHub || missingMappings) {
+                    Card(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp)) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 20.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "完成初始化配置后开始同步",
+                                    style = COUITheme.textStyles.bodyL,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.labelPrimary,
+                                )
+                                Text(
+                                    text = "检测到以下必需配置尚未就绪，完成后将自动发现并同步双端项目：",
+                                    style = COUITheme.textStyles.bodyS,
+                                    color = colors.labelSecondary,
+                                )
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(subtleSurfaceColor(darkAlpha = 0.065f, lightAlpha = 0.045f))
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (missingHub) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(colors.orange),
+                                        )
+                                        Text(
+                                            text = "未配置同步中转目录（Sync Hub）：请指定 NAS、移动硬盘或共享目录",
+                                            style = COUITheme.textStyles.bodyXS,
+                                            color = colors.labelPrimary,
+                                        )
+                                    }
+                                }
+                                if (missingMappings) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(colors.orange),
+                                        )
+                                        Text(
+                                            text = "未添加共享盘路径映射：请建立 Windows 盘符/UNC 路径与 macOS 挂载路径对应关系",
+                                            style = COUITheme.textStyles.bodyXS,
+                                            color = colors.labelPrimary,
+                                        )
+                                    }
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                TextButton(
+                                    text = "前往设置配置",
+                                    onClick = onNavigateSettings,
+                                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                                    minHeight = 36.dp,
+                                    insideMargin = PaddingValues(horizontal = 16.dp, vertical = 7.dp),
+                                )
+                                TextButton(
+                                    text = "立即刷新",
+                                    onClick = onSyncNow,
+                                    enabled = !busy,
+                                    colors = ButtonDefaults.textButtonColors(),
+                                    minHeight = 36.dp,
+                                    insideMargin = PaddingValues(horizontal = 14.dp, vertical = 7.dp),
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    Card(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp)) {
+                        EmptyState(
+                            title = "暂无可同步的本地项目",
+                            subtitle = "请前往「设置」确认像素蛋糕数据目录与 Sync Hub 同步仓路径",
+                            actionText = "立即刷新",
+                            onActionClick = onSyncNow,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 28.dp),
+                        )
+                    }
                 }
             }
         } else if (filteredProjects.isEmpty()) {
@@ -802,6 +1085,67 @@ internal fun ProjectsPage(
                         },
                         modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
                     )
+                }
+            }
+        } else if (ultraWide) {
+            items(
+                count = chunkedRows.size,
+                key = { rowIdx ->
+                    val row = chunkedRows[rowIdx]
+                    if (row.size == 2) {
+                        "${row[0].account}_${row[0].projectId}__${row[1].account}_${row[1].projectId}"
+                    } else {
+                        "${row[0].account}_${row[0].projectId}"
+                    }
+                },
+                contentType = {
+                    when {
+                        selectionMode -> "row_select"
+                        compactMode -> "row_compact"
+                        else -> "row_normal"
+                    }
+                },
+            ) { rowIdx ->
+                val row = chunkedRows[rowIdx]
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = if (compactMode) 8.dp else 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    row.forEach { proj ->
+                        val key = projectSelectionKey(proj)
+                        Box(modifier = Modifier.weight(1f)) {
+                            ProjectCard(
+                                proj = proj,
+                                pixcakeRunning = status.pixcakeRunning,
+                                busy = busy,
+                                compactMode = compactMode,
+                                selectionMode = selectionMode,
+                                selected = key in selectedKeys,
+                                isScrolling = isListScrolling,
+                                onToggleSelect = { handleSelectionClick(key) },
+                                onLongPressSelect = {
+                                    lastSelectedKey = key
+                                    onEnterSelection(key)
+                                },
+                                onOpenDetail = { detailTargetKey = proj.account to proj.projectId },
+                                onToggleAutoSync = { onToggleAutoSync(proj.account, proj.projectId, it) },
+                                onPush = { onPush(proj, false) },
+                                onPull = { onPull(proj, false, false) },
+                                onPullAllowMissing = { pendingForceMissingPull = proj },
+                                onOpenConflict = { conflictTarget = proj },
+                                onQuickAddMapping = onQuickAddMapping,
+                                onCopyError = { err -> onCopyText(err, "失败原因") },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                    if (row.size == 1) {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
                 }
             }
         } else {
@@ -829,16 +1173,23 @@ internal fun ProjectsPage(
                     selectionMode = selectionMode,
                     selected = key in selectedKeys,
                     isScrolling = isListScrolling,
-                    onToggleSelect = { onToggleSelect(key) },
-                    onLongPressSelect = { onEnterSelection(key) },
-                    onOpenDetail = { detailTarget = proj },
+                    onToggleSelect = { handleSelectionClick(key) },
+                    onLongPressSelect = {
+                        lastSelectedKey = key
+                        onEnterSelection(key)
+                    },
+                    onOpenDetail = { detailTargetKey = proj.account to proj.projectId },
                     onToggleAutoSync = { onToggleAutoSync(proj.account, proj.projectId, it) },
                     onPush = { onPush(proj, false) },
                     onPull = { onPull(proj, false, false) },
-                    onPullAllowMissing = { onPull(proj, false, true) },
+                    onPullAllowMissing = { pendingForceMissingPull = proj },
                     onOpenConflict = { conflictTarget = proj },
                     onQuickAddMapping = onQuickAddMapping,
                     onCopyError = { err -> onCopyText(err, "失败原因") },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = if (compactMode) 6.dp else 10.dp),
                 )
             }
         }
@@ -851,8 +1202,15 @@ private fun ConflictDiffPanel(
     currentOs: String,
 ) {
     val colors = COUITheme.colorScheme
-    val localOsLabel = if (currentOs == "windows") "Windows" else "macOS"
-    val remoteOsLabel = proj.remoteSourceOs ?: "对端"
+    val localOsLabel = formatOsLabel(currentOs)
+    val remoteOsLabel = proj.remoteSourceOs?.takeIf { it.isNotBlank() }?.let(::formatOsLabel) ?: "对端"
+    val localTimeLabel = if (proj.localUpdatedMs > 0L) formatLocalTimeMs(proj.localUpdatedMs) else "未知"
+    val remoteTimeLabel = proj.remoteUpdatedUtc?.takeIf { it.isNotBlank() }?.let(::formatLocalTime) ?: "未知"
+    val localRevLabel = proj.localRevId?.takeIf { it.isNotBlank() }?.take(12) ?: "未同步"
+    val remoteRevLabel = proj.remoteRevId?.takeIf { it.isNotBlank() }?.take(12) ?: "未知"
+    val remoteSourceLabel = proj.remoteSourceDevice?.takeIf { it.isNotBlank() }?.let { dev ->
+        "$dev · $remoteOsLabel"
+    } ?: remoteOsLabel
 
     fun diffTag(a: Long, b: Long): String {
         val d = a - b
@@ -880,21 +1238,57 @@ private fun ConflictDiffPanel(
                 style = COUITheme.textStyles.bodyS,
                 fontWeight = FontWeight.SemiBold,
                 color = colors.primary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = "照片：${proj.thumbnailCount} 张${diffTag(proj.thumbnailCount, proj.remoteThumbnailCount)}",
                 style = COUITheme.textStyles.bodyXS,
                 color = colors.labelPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = "已修：${proj.editedCount} 张${diffTag(proj.editedCount, proj.remoteEditedCount)}",
                 style = COUITheme.textStyles.bodyXS,
                 color = colors.labelPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = "标星：${proj.starCount} 张${diffTag(proj.starCount, proj.remoteStarCount)}",
                 style = COUITheme.textStyles.bodyXS,
                 color = colors.labelPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 2.dp)
+                    .height(0.5.dp)
+                    .background(colors.divider.copy(alpha = 0.45f)),
+            )
+            Text(
+                text = "修改：$localTimeLabel",
+                style = COUITheme.textStyles.bodyXS,
+                color = colors.labelSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "来源：本机 · $localOsLabel",
+                style = COUITheme.textStyles.bodyXS,
+                color = colors.labelTertiary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "版本：$localRevLabel",
+                style = COUITheme.textStyles.bodyXS,
+                color = colors.labelTertiary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
 
@@ -911,29 +1305,58 @@ private fun ConflictDiffPanel(
                 style = COUITheme.textStyles.bodyS,
                 fontWeight = FontWeight.SemiBold,
                 color = colors.orange,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = "照片：${proj.remoteThumbnailCount} 张${diffTag(proj.remoteThumbnailCount, proj.thumbnailCount)}",
                 style = COUITheme.textStyles.bodyXS,
                 color = colors.labelPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = "已修：${proj.remoteEditedCount} 张${diffTag(proj.remoteEditedCount, proj.editedCount)}",
                 style = COUITheme.textStyles.bodyXS,
                 color = colors.labelPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = "标星：${proj.remoteStarCount} 张${diffTag(proj.remoteStarCount, proj.starCount)}",
                 style = COUITheme.textStyles.bodyXS,
                 color = colors.labelPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
-            proj.remoteUpdatedUtc?.let { ts ->
-                Text(
-                    text = ts.take(19).replace('T', ' '),
-                    style = COUITheme.textStyles.bodyXS,
-                    color = colors.labelTertiary,
-                )
-            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 2.dp)
+                    .height(0.5.dp)
+                    .background(colors.divider.copy(alpha = 0.45f)),
+            )
+            Text(
+                text = "修改：$remoteTimeLabel",
+                style = COUITheme.textStyles.bodyXS,
+                color = colors.labelSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "来源：$remoteSourceLabel",
+                style = COUITheme.textStyles.bodyXS,
+                color = colors.labelTertiary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "版本：$remoteRevLabel",
+                style = COUITheme.textStyles.bodyXS,
+                color = colors.labelTertiary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -943,16 +1366,18 @@ private fun ProjectDetailDialogBody(
     proj: SyncedProjectView,
     detail: ProjectDetailInfo?,
     loading: Boolean,
+    detailError: String?,
     currentOs: String,
     pixcakeRunning: Boolean,
     busy: Boolean,
-    onOpenFolder: (String) -> Unit,
+    onRetryDetail: () -> Unit,
+    onOpenPath: (String) -> Unit,
     onCopyText: (String, String) -> Unit,
     onQuickAddMapping: (String) -> Unit,
     onPullAllowMissing: () -> Unit,
     onRequestForcePush: () -> Unit,
     onPullLatest: () -> Unit,
-    onRestoreRevision: (String) -> Unit,
+    onRestoreRevision: (HistoryRevView) -> Unit,
     onClose: () -> Unit,
 ) {
     val colors = COUITheme.colorScheme
@@ -973,6 +1398,7 @@ private fun ProjectDetailDialogBody(
                 name = proj.name,
                 projectId = proj.projectId,
                 size = 46.dp,
+                cacheVersion = "${proj.localUpdatedMs}_${proj.remoteUpdatedUtc.orEmpty()}",
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -989,10 +1415,27 @@ private fun ProjectDetailDialogBody(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                val remoteTs = detail?.remoteUpdatedUtc ?: proj.remoteUpdatedUtc
-                if (remoteTs != null) {
+                val localMs = detail?.localUpdatedMs?.takeIf { it > 0L } ?: proj.localUpdatedMs
+                if (localMs > 0L) {
                     Text(
-                        text = "同步仓最新：${remoteTs.take(16).replace('T', ' ')}（${proj.remoteSourceOs ?: "对端"}）",
+                        text = "本机修改：${formatLocalTimeMs(localMs)}",
+                        style = COUITheme.textStyles.bodyXS,
+                        color = colors.labelSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                val remoteTs = detail?.remoteUpdatedUtc ?: proj.remoteUpdatedUtc
+                if (!remoteTs.isNullOrBlank()) {
+                    val remoteLocal = formatLocalTime(remoteTs)
+                    val remoteRel = formatRelativeLocalTime(remoteTs)
+                    val remoteOs = (detail?.remoteSourceOs ?: proj.remoteSourceOs)
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let(::formatOsLabel)
+                        ?: "对端"
+                    val relSuffix = if (remoteRel.isNotBlank() && remoteRel != remoteLocal) " · $remoteRel" else ""
+                    Text(
+                        text = "同步仓最新：$remoteLocal$relSuffix（$remoteOs）",
                         style = COUITheme.textStyles.bodyXS,
                         color = colors.labelSecondary,
                         maxLines = 1,
@@ -1044,6 +1487,40 @@ private fun ProjectDetailDialogBody(
                 style = COUITheme.textStyles.bodyXS,
                 color = colors.labelTertiary,
             )
+        } else if (detailError != null) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.error.copy(alpha = 0.09f))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "读取项目详情失败",
+                        style = COUITheme.textStyles.bodyXS,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.error,
+                    )
+                    TextButton(
+                        text = "重试",
+                        onClick = onRetryDetail,
+                        colors = ButtonDefaults.textButtonColorsBorderless(),
+                        minHeight = 24.dp,
+                        insideMargin = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                }
+                Text(
+                    text = detailError,
+                    style = COUITheme.textStyles.bodyXS,
+                    color = colors.labelSecondary,
+                )
+            }
         } else if (detail != null) {
             val winPath = detail.windowsRootPath
             val macPath = detail.macRootPath
@@ -1081,7 +1558,7 @@ private fun ProjectDetailDialogBody(
                             if (detail.localRootExists && !detail.localRootPath.isNullOrBlank()) {
                                 TextButton(
                                     text = if (currentOs == "windows") "打开目录" else "在访达中显示",
-                                    onClick = { onOpenFolder(detail.localRootPath) },
+                                    onClick = { onOpenPath(detail.localRootPath) },
                                     colors = ButtonDefaults.textButtonColorsBorderless(),
                                     minHeight = 26.dp,
                                     insideMargin = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
@@ -1178,9 +1655,17 @@ private fun ProjectDetailDialogBody(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            val revLocalTime = formatLocalTime(rev.createdUtc)
+                            val revRelTime = formatRelativeLocalTime(rev.createdUtc)
+                            val revTimeLabel = if (revRelTime.isNotBlank() && revRelTime != revLocalTime) {
+                                "$revLocalTime（$revRelTime）"
+                            } else {
+                                revLocalTime
+                            }
+                            val revOsLabel = rev.sourceOs.takeIf { it.isNotBlank() }?.let(::formatOsLabel) ?: "对端"
                             Column(modifier = Modifier.weight(1f).padding(end = 6.dp)) {
                                 Text(
-                                    text = "${rev.revId.take(12)} · ${rev.sourceOs}${if (rev.isCurrentHead) "（最新）" else ""}",
+                                    text = "${rev.revId.take(12)} · $revOsLabel${if (rev.isCurrentHead) "（最新）" else ""}",
                                     style = COUITheme.textStyles.bodyXS,
                                     fontWeight = FontWeight.Medium,
                                     color = colors.labelPrimary,
@@ -1188,7 +1673,7 @@ private fun ProjectDetailDialogBody(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    text = "${rev.createdUtc.take(16).replace('T', ' ')} · ${rev.sourceDeviceName}",
+                                    text = "$revTimeLabel · ${rev.sourceDeviceName}",
                                     style = COUITheme.textStyles.bodyXS,
                                     color = colors.labelTertiary,
                                     maxLines = 1,
@@ -1198,7 +1683,7 @@ private fun ProjectDetailDialogBody(
                             if (rev.snapshotAvailable && !rev.isCurrentHead) {
                                 TextButton(
                                     text = "恢复",
-                                    onClick = { onRestoreRevision(rev.revId) },
+                                    onClick = { onRestoreRevision(rev) },
                                     enabled = !busy && !pixcakeRunning,
                                     colors = ButtonDefaults.textButtonColorsBorderless(),
                                     minHeight = 28.dp,
@@ -1253,6 +1738,7 @@ private fun ProjectCard(
     onOpenConflict: () -> Unit,
     onQuickAddMapping: (String) -> Unit,
     onCopyError: (String) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val colors = COUITheme.colorScheme
     val (badgeText, badgeBg, badgeFg) = when (proj.status) {
@@ -1279,9 +1765,7 @@ private fun ProjectCard(
     }
 
     Card(
-        modifier = Modifier
-            .padding(horizontal = 16.dp)
-            .padding(bottom = if (compactMode) 6.dp else 10.dp),
+        modifier = modifier,
         colors = CardDefaults.defaultColors(color = cardBg),
         onClick = {
             when {
@@ -1318,6 +1802,7 @@ private fun ProjectCard(
                     name = proj.name,
                     projectId = proj.projectId,
                     size = if (compactMode) 34.dp else 46.dp,
+                    cacheVersion = "${proj.localUpdatedMs}_${proj.remoteUpdatedUtc.orEmpty()}",
                     isScrolling = isScrolling,
                 )
                 Spacer(Modifier.width(if (compactMode) 10.dp else 12.dp))
@@ -1383,6 +1868,7 @@ private fun ProjectCard(
                         Switch(
                             checked = proj.autoSync,
                             onCheckedChange = onToggleAutoSync,
+                            enabled = !busy,
                         )
                     }
                 }

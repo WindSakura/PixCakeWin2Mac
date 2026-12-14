@@ -1,6 +1,6 @@
 use crate::config::{
-    acquire_hub_lock, atomic_write_json, current_os_name, save_hub_config, HubConfig, LocalConfig,
-    RuntimePaths,
+    acquire_hub_lock, atomic_write_json, current_os_name, mutate_hub_config, HubConfig,
+    LocalConfig, RuntimePaths,
 };
 use crate::db::{
     compute_project_fingerprint, is_project_deleted_locally, list_local_projects, LocalProjectEntry,
@@ -18,11 +18,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-static COVER_PATH_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+const MAX_COVER_CACHE_ENTRIES: usize = 512;
+const COVER_NONE_TTL: Duration = Duration::from_secs(15);
+
+static COVER_PATH_CACHE: LazyLock<Mutex<HashMap<String, (Instant, Option<String>)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -274,14 +278,24 @@ fn resolve_cover_path(
         icon_key,
         remote_snap
     );
-    let cache = COVER_PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache
+    let cached_hit = COVER_PATH_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&cache_key)
-        .cloned()
-    {
-        return hit;
+        .cloned();
+    if let Some((cached_at, cached_path)) = cached_hit {
+        match cached_path {
+            Some(path) => {
+                if Path::new(&path).is_file() {
+                    return Some(path);
+                }
+            }
+            None => {
+                if cached_at.elapsed() < COVER_NONE_TTL {
+                    return None;
+                }
+            }
+        }
     }
 
     let ws_root = local_cfg
@@ -324,11 +338,11 @@ fn resolve_cover_path(
         }
     }
 
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() > 512 {
+    let mut guard = COVER_PATH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_COVER_CACHE_ENTRIES && !guard.contains_key(&cache_key) {
         guard.clear();
     }
-    guard.insert(cache_key, found.clone());
+    guard.insert(cache_key, (Instant::now(), found.clone()));
     found
 }
 
@@ -1253,6 +1267,60 @@ pub fn restore_project_revision(
     Ok(outcome)
 }
 
+/// Restore a specific revision and automatically disable `auto_sync` when restoring a non-HEAD
+/// historical revision so the background daemon does not immediately overwrite it with HEAD.
+pub fn restore_project_revision_and_sync_state(
+    paths: &RuntimePaths,
+    local_cfg: &LocalConfig,
+    hub_cfg: &mut HubConfig,
+    account: &str,
+    project_id: i64,
+    rev_id: &str,
+    allow_missing: bool,
+    skip_process_check: bool,
+) -> Result<(ImportOutcome, bool)> {
+    let hub_dir = Path::new(&local_cfg.sync_hub_dir);
+    let head_file = hub_project_dir(hub_dir, account, project_id).join("head.json");
+    let is_historical_rev = if head_file.is_file() {
+        fs::read_to_string(&head_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<HubProjectHead>(&s).ok())
+            .map(|head| head.rev_id != rev_id)
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    let outcome = restore_project_revision(
+        paths,
+        local_cfg,
+        hub_cfg,
+        account,
+        project_id,
+        rev_id,
+        allow_missing,
+        skip_process_check,
+    )?;
+
+    let mut disabled_auto_sync = false;
+    if is_historical_rev && hub_cfg.is_project_auto_sync_for(account, project_id) {
+        if !local_cfg.sync_hub_dir.trim().is_empty() {
+            let updated = mutate_hub_config(hub_dir, |cfg| {
+                cfg.set_project_auto_sync_for(account, project_id, false);
+                cfg.updated_by = local_cfg.device_name.clone();
+                Ok(())
+            })?;
+            *hub_cfg = updated;
+        } else {
+            hub_cfg.set_project_auto_sync_for(account, project_id, false);
+            hub_cfg.updated_by = local_cfg.device_name.clone();
+        }
+        disabled_auto_sync = true;
+    }
+
+    Ok((outcome, disabled_auto_sync))
+}
+
 /// Auto-heal missing or outdated local baseline markers for projects whose local content
 /// fingerprint already matches the remote Sync Hub HEAD (e.g. after switching between portable
 /// and installed standard mode). Prevents spurious "no common baseline" conflicts on future edits.
@@ -1380,10 +1448,23 @@ pub fn rollback_backup_and_sync_state(
 
     let mut disabled_auto_sync = false;
     if hub_cfg.is_project_auto_sync_for(&st.account, st.project_id) {
-        hub_cfg.set_project_auto_sync_for(&st.account, st.project_id, false);
-        hub_cfg.updated_by = local_cfg.device_name.clone();
         if !local_cfg.sync_hub_dir.trim().is_empty() {
-            let _ = save_hub_config(hub_dir, hub_cfg);
+            match mutate_hub_config(hub_dir, |cfg| {
+                cfg.set_project_auto_sync_for(&st.account, st.project_id, false);
+                cfg.updated_by = local_cfg.device_name.clone();
+                Ok(())
+            }) {
+                Ok(updated) => {
+                    *hub_cfg = updated;
+                }
+                Err(_) => {
+                    hub_cfg.set_project_auto_sync_for(&st.account, st.project_id, false);
+                    hub_cfg.updated_by = local_cfg.device_name.clone();
+                }
+            }
+        } else {
+            hub_cfg.set_project_auto_sync_for(&st.account, st.project_id, false);
+            hub_cfg.updated_by = local_cfg.device_name.clone();
         }
         disabled_auto_sync = true;
     }

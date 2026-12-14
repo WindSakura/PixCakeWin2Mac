@@ -35,12 +35,11 @@ pub const NON_FATAL_ATTACHMENT_TABLES: [&str; 3] = [
     "scene_enhance_cache",
 ];
 
+const MAX_CACHE_ENTRIES: usize = 512;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DbFileStamp {
-    db_len: u64,
-    db_mtime_nanos: u128,
-    wal_len: u64,
-    wal_mtime_nanos: u128,
+    entries: Vec<(String, u64, u128, u64, u128)>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,17 +76,42 @@ fn file_stamp_pair(path: &Path) -> (u64, u128) {
     }
 }
 
-fn db_file_stamp(project_db: &Path) -> DbFileStamp {
-    let (db_len, db_mtime_nanos) = file_stamp_pair(project_db);
-    let mut wal_os = project_db.as_os_str().to_os_string();
+fn single_db_stamp(name: String, path: &Path) -> (String, u64, u128, u64, u128) {
+    let (db_len, db_mtime_nanos) = file_stamp_pair(path);
+    let mut wal_os = path.as_os_str().to_os_string();
     wal_os.push("-wal");
     let (wal_len, wal_mtime_nanos) = file_stamp_pair(Path::new(&wal_os));
-    DbFileStamp {
-        db_len,
-        db_mtime_nanos,
-        wal_len,
-        wal_mtime_nanos,
+    (name, db_len, db_mtime_nanos, wal_len, wal_mtime_nanos)
+}
+
+fn db_file_stamp(project_db: &Path) -> DbFileStamp {
+    let mut entries = Vec::new();
+    if let Some(parent) = project_db.parent() {
+        if let Ok(rd) = fs::read_dir(parent) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                let is_db = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("db"))
+                    .unwrap_or(false);
+                if !is_db || !path.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                entries.push(single_db_stamp(name, &path));
+            }
+        }
     }
+    if entries.is_empty() && project_db.is_file() {
+        let name = project_db
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "project.db".to_string());
+        entries.push(single_db_stamp(name, project_db));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    DbFileStamp { entries }
 }
 
 pub const CONFLICT_TABLES: [(&str, &str); 8] = [
@@ -589,6 +613,9 @@ fn cached_project_star_count(project_db: &Path) -> i64 {
     })()
     .unwrap_or(0);
     if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_CACHE_ENTRIES {
+            guard.clear();
+        }
         guard.insert(
             project_db.to_path_buf(),
             CachedStarCount { stamp, star_count },
@@ -597,9 +624,165 @@ fn cached_project_star_count(project_db: &Path) -> i64 {
     star_count
 }
 
-/// Compute a stable content fingerprint of a local project (project.db tables & active opt_record files)
+fn append_sql_value_summary(acc: &mut String, val: rusqlite::Result<ValueRef<'_>>) {
+    use sha2::{Digest, Sha256};
+
+    match val {
+        Ok(ValueRef::Integer(i)) => acc.push_str(&i.to_string()),
+        Ok(ValueRef::Text(b)) => acc.push_str(&String::from_utf8_lossy(b)),
+        Ok(ValueRef::Real(f)) => acc.push_str(&f.to_string()),
+        Ok(ValueRef::Blob(b)) => {
+            acc.push_str(&format!("b:{}:{:x}", b.len(), Sha256::digest(b)));
+        }
+        _ => {}
+    }
+}
+
+fn summarize_table_columns(
+    conn: &Connection,
+    table: &str,
+    wanted: &[&str],
+) -> Result<Option<String>> {
+    let cols: HashSet<String> = table_columns(conn, table)?.into_iter().collect();
+    let selected: Vec<&str> = wanted
+        .iter()
+        .copied()
+        .filter(|c| cols.contains(*c))
+        .collect();
+    if selected.is_empty() {
+        return Ok(None);
+    }
+    let order = if cols.contains("id") {
+        " ORDER BY \"id\""
+    } else {
+        ""
+    };
+    let col_expr = selected
+        .iter()
+        .map(|c| format!("\"{c}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT {col_expr} FROM \"{table}\"{order}");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut acc = String::new();
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        for idx in 0..selected.len() {
+            if idx > 0 {
+                acc.push('|');
+            }
+            append_sql_value_summary(&mut acc, r.get_ref(idx));
+        }
+        acc.push(';');
+    }
+    Ok(Some(acc))
+}
+
+fn is_path_like_column(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("path") || lower.contains("dir") || lower.contains("file")
+}
+
+fn summarize_aux_db(
+    db_name: &str,
+    db_path: &Path,
+    ordered_summary: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    let conn = open_readonly(db_path)?;
+    let mut tables: Vec<String> = existing_tables(&conn)?
+        .into_iter()
+        .filter(|t| !t.to_ascii_lowercase().starts_with("sqlite_") && safe_sql_ident(t).is_ok())
+        .collect();
+    tables.sort();
+
+    for table in tables {
+        let Ok(all_cols) = table_columns(&conn, &table) else {
+            continue;
+        };
+        let selected: Vec<&str> = all_cols
+            .iter()
+            .map(String::as_str)
+            .filter(|c| !is_path_like_column(c) && safe_sql_ident(c).is_ok())
+            .collect();
+        if selected.is_empty() {
+            continue;
+        }
+        let col_expr = selected
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let order = if all_cols.iter().any(|c| c == "id") {
+            " ORDER BY \"id\"".to_string()
+        } else {
+            let ordinals = (1..=selected.len())
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(" ORDER BY {ordinals}")
+        };
+        let sql = format!("SELECT {col_expr} FROM \"{table}\"{order}");
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            continue;
+        };
+        let Ok(mut rows) = stmt.query([]) else {
+            continue;
+        };
+        let mut acc = String::new();
+        while let Ok(Some(r)) = rows.next() {
+            for idx in 0..selected.len() {
+                if idx > 0 {
+                    acc.push('|');
+                }
+                append_sql_value_summary(&mut acc, r.get_ref(idx));
+            }
+            acc.push(';');
+        }
+        ordered_summary.insert(format!("aux:{db_name}:{table}"), acc);
+    }
+    Ok(())
+}
+
+fn collect_aux_db_summaries(
+    project_dir: &Path,
+    ordered_summary: &mut BTreeMap<String, String>,
+) {
+    let Ok(rd) = fs::read_dir(project_dir) else {
+        return;
+    };
+    let mut aux_dbs: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            if !path.is_file() {
+                return None;
+            }
+            let is_db = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("db"))
+                .unwrap_or(false);
+            if !is_db {
+                return None;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.eq_ignore_ascii_case("project.db") {
+                return None;
+            }
+            Some((name, path))
+        })
+        .collect();
+    aux_dbs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (db_name, db_path) in aux_dbs {
+        // Ignore unreadable auxiliary DBs so they never block syncing the primary project.
+        let _ = summarize_aux_db(&db_name, &db_path, ordered_summary);
+    }
+}
+
+/// Compute a stable content fingerprint of a local project (project.db tables & auxiliary DBs)
 /// independent of OS-specific absolute prefixes so Win/Mac comparisons are deterministic.
-/// Uses a `(project.db + wal mtime/size, index metadata)` cache so unchanged projects avoid SQLite reads.
+/// Uses a `(project_dir *.db + wal mtime/size, index metadata)` cache so unchanged projects avoid SQLite reads.
 pub fn compute_project_fingerprint(entry: &LocalProjectEntry) -> Result<String> {
     use sha2::{Digest, Sha256};
 
@@ -633,13 +816,13 @@ pub fn compute_project_fingerprint(entry: &LocalProjectEntry) -> Result<String> 
     hasher.update(entry.thumbnail_count.to_le_bytes());
     hasher.update(entry.edited_count.to_le_bytes());
 
+    let mut ordered_summary: BTreeMap<String, String> = BTreeMap::new();
+
     if pdb.is_file() {
         let conn = open_readonly(&pdb)?;
         let tables = existing_tables(&conn)?;
-        let mut ordered_summary: BTreeMap<String, String> = BTreeMap::new();
 
         if tables.contains("thumbnail") {
-            let cols: HashSet<String> = table_columns(&conn, "thumbnail")?.into_iter().collect();
             let wanted = [
                 "id",
                 "starLevel",
@@ -649,41 +832,28 @@ pub fn compute_project_fingerprint(entry: &LocalProjectEntry) -> Result<String> 
                 "oriFileFastMD5",
                 "uuidKey",
             ];
-            let selected: Vec<&str> = wanted
-                .iter()
-                .copied()
-                .filter(|c| cols.contains(*c))
-                .collect();
-            if !selected.is_empty() {
-                let order = if cols.contains("id") { " ORDER BY \"id\"" } else { "" };
-                let col_expr = selected
-                    .iter()
-                    .map(|c| format!("\"{c}\""))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let sql = format!("SELECT {col_expr} FROM \"thumbnail\"{order}");
-                let mut stmt = conn.prepare(&sql)?;
-                let mut acc = String::new();
-                let mut rows = stmt.query([])?;
-                while let Some(r) = rows.next()? {
-                    for idx in 0..selected.len() {
-                        if idx > 0 {
-                            acc.push('|');
-                        }
-                        match r.get_ref(idx) {
-                            Ok(ValueRef::Integer(i)) => acc.push_str(&i.to_string()),
-                            Ok(ValueRef::Text(b)) => acc.push_str(&String::from_utf8_lossy(b)),
-                            Ok(ValueRef::Real(f)) => acc.push_str(&f.to_string()),
-                            _ => {}
-                        }
-                    }
-                    acc.push(';');
-                }
+            if let Some(acc) = summarize_table_columns(&conn, "thumbnail", &wanted)? {
                 ordered_summary.insert("thumbnail".into(), acc);
             }
         }
+        if tables.contains("sub_thumbnail") {
+            let wanted = [
+                "id",
+                "uuid",
+                "thumbnailId",
+                "starLevel",
+                "editState",
+                "isEdited",
+                "status",
+                "update_time",
+            ];
+            if let Some(acc) = summarize_table_columns(&conn, "sub_thumbnail", &wanted)? {
+                ordered_summary.insert("sub_thumbnail".into(), acc);
+            }
+        }
         if tables.contains("presets_config_detail") {
-            let cols: HashSet<String> = table_columns(&conn, "presets_config_detail")?.into_iter().collect();
+            let cols: HashSet<String> =
+                table_columns(&conn, "presets_config_detail")?.into_iter().collect();
             let wanted = ["id", "thumbId", "beautifyCfg", "paletteCfg", "update_time"];
             let selected: Vec<&str> = wanted
                 .iter()
@@ -691,7 +861,11 @@ pub fn compute_project_fingerprint(entry: &LocalProjectEntry) -> Result<String> 
                 .filter(|c| cols.contains(*c))
                 .collect();
             if !selected.is_empty() {
-                let order = if cols.contains("id") { " ORDER BY \"id\"" } else { "" };
+                let order = if cols.contains("id") {
+                    " ORDER BY \"id\""
+                } else {
+                    ""
+                };
                 let col_expr = selected
                     .iter()
                     .map(|c| format!("\"{c}\""))
@@ -726,88 +900,33 @@ pub fn compute_project_fingerprint(entry: &LocalProjectEntry) -> Result<String> 
             }
         }
         if tables.contains("thumb_opt_record") {
-            let cols: HashSet<String> = table_columns(&conn, "thumb_opt_record")?.into_iter().collect();
             let wanted = ["id", "uuid", "thumbnailId", "created_time", "optJson"];
-            let selected: Vec<&str> = wanted
-                .iter()
-                .copied()
-                .filter(|c| cols.contains(*c))
-                .collect();
-            if !selected.is_empty() {
-                let order = if cols.contains("id") { " ORDER BY \"id\"" } else { "" };
-                let col_expr = selected
-                    .iter()
-                    .map(|c| format!("\"{c}\""))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let sql = format!("SELECT {col_expr} FROM \"thumb_opt_record\"{order}");
-                let mut stmt = conn.prepare(&sql)?;
-                let mut acc = String::new();
-                let mut rows = stmt.query([])?;
-                while let Some(r) = rows.next()? {
-                    for idx in 0..selected.len() {
-                        if idx > 0 {
-                            acc.push('|');
-                        }
-                        match r.get_ref(idx) {
-                            Ok(ValueRef::Integer(i)) => acc.push_str(&i.to_string()),
-                            Ok(ValueRef::Text(b)) => acc.push_str(&String::from_utf8_lossy(b)),
-                            Ok(ValueRef::Real(f)) => acc.push_str(&f.to_string()),
-                            _ => {}
-                        }
-                    }
-                    acc.push(';');
-                }
+            if let Some(acc) = summarize_table_columns(&conn, "thumb_opt_record", &wanted)? {
                 ordered_summary.insert("thumb_opt_record".into(), acc);
             }
         }
         if tables.contains("fr_cluster2thumb") {
-            let cols: HashSet<String> = table_columns(&conn, "fr_cluster2thumb")?.into_iter().collect();
             let wanted = ["id", "thumb_id", "project_id"];
-            let selected: Vec<&str> = wanted
-                .iter()
-                .copied()
-                .filter(|c| cols.contains(*c))
-                .collect();
-            if !selected.is_empty() {
-                let order = if cols.contains("id") { " ORDER BY \"id\"" } else { "" };
-                let col_expr = selected
-                    .iter()
-                    .map(|c| format!("\"{c}\""))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let sql = format!("SELECT {col_expr} FROM \"fr_cluster2thumb\"{order}");
-                if let Ok(mut stmt) = conn.prepare(&sql) {
-                    let mut acc = String::new();
-                    if let Ok(mut rows) = stmt.query([]) {
-                        while let Ok(Some(r)) = rows.next() {
-                            for idx in 0..selected.len() {
-                                if idx > 0 {
-                                    acc.push('|');
-                                }
-                                match r.get_ref(idx) {
-                                    Ok(ValueRef::Integer(i)) => acc.push_str(&i.to_string()),
-                                    Ok(ValueRef::Text(b)) => acc.push_str(&String::from_utf8_lossy(b)),
-                                    _ => {}
-                                }
-                            }
-                            acc.push(';');
-                        }
-                    }
-                    ordered_summary.insert("fr_cluster2thumb".into(), acc);
-                }
+            if let Ok(Some(acc)) = summarize_table_columns(&conn, "fr_cluster2thumb", &wanted) {
+                ordered_summary.insert("fr_cluster2thumb".into(), acc);
             }
         }
-        for (k, v) in ordered_summary {
-            hasher.update(k.as_bytes());
-            hasher.update(v.as_bytes());
-        }
+    }
+
+    collect_aux_db_summaries(&entry.project_dir, &mut ordered_summary);
+
+    for (k, v) in ordered_summary {
+        hasher.update(k.as_bytes());
+        hasher.update(v.as_bytes());
     }
 
     let fp = format!("{:x}", hasher.finalize());
     if let Some(st) = stamp {
         let cache = FP_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= MAX_CACHE_ENTRIES {
+                guard.clear();
+            }
             guard.insert(
                 pdb,
                 CachedFingerprint {

@@ -95,7 +95,46 @@ pub fn parse_account_uid(account: &str) -> Result<i64> {
         .map_err(|_| anyhow!("账号 ID 超出范围：{account}"))
 }
 
+fn parse_windows_unc_root(raw: &str) -> Option<(String, String, String)> {
+    let trimmed = raw.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("\\\\") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("//") {
+        r
+    } else {
+        return None;
+    };
+    let normalized = rest.replace('\\', "/");
+    let mut parts = normalized.splitn(3, '/');
+    let server = parts.next()?.trim_end();
+    let share = parts.next()?.trim_end();
+    if server.is_empty()
+        || share.is_empty()
+        || server == "."
+        || server == ".."
+        || share == "."
+        || share == ".."
+        || server.contains(':')
+        || server.starts_with(' ')
+        || share.starts_with(' ')
+    {
+        return None;
+    }
+    let tail = parts.next().unwrap_or("").trim_end_matches('/').to_string();
+    Some((server.to_string(), share.to_string(), tail))
+}
+
+pub fn is_windows_unc_path(s: &str) -> bool {
+    parse_windows_unc_root(s).is_some()
+}
+
 pub fn normalize_windows_path(raw: &str) -> String {
+    if let Some((server, share, tail)) = parse_windows_unc_root(raw) {
+        if tail.is_empty() {
+            return format!("//{server}/{share}");
+        }
+        return format!("//{server}/{share}/{tail}");
+    }
     let mut s = raw.trim().replace('\\', "/");
     if s.len() == 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':' {
         s.push('/');
@@ -117,11 +156,15 @@ pub fn normalize_mac_path(raw: &str) -> String {
 
 pub fn is_windows_abs_path(s: &str) -> bool {
     let b = s.as_bytes();
-    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\')
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\')
+    {
+        return true;
+    }
+    is_windows_unc_path(s)
 }
 
 pub fn is_mac_abs_path(s: &str) -> bool {
-    s.starts_with('/')
+    s.starts_with('/') && !is_windows_unc_path(s)
 }
 
 pub fn detect_path_os(path: &str) -> Option<TargetOs> {
@@ -136,6 +179,14 @@ pub fn detect_path_os(path: &str) -> Option<TargetOs> {
 
 /// Returns parent directory string matching the style of the input path (forward slashes for both Win & Mac, matching PixCake).
 pub fn parent_dir_string(path: &str) -> Option<String> {
+    if let Some((server, share, tail)) = parse_windows_unc_root(path) {
+        if tail.is_empty() {
+            return None;
+        }
+        let full = format!("//{server}/{share}/{tail}");
+        let idx = full.rfind('/')?;
+        return Some(full[..idx].to_string());
+    }
     let norm = path.replace('\\', "/");
     let idx = norm.rfind('/')?;
     if idx == 0 {
@@ -220,6 +271,7 @@ pub fn translate_path(
         }
         (TargetOs::MacOs, TargetOs::Windows) => {
             let norm = normalize_mac_path(raw_path);
+            let norm_lower = norm.to_ascii_lowercase();
             let mut sorted: Vec<_> = rules
                 .iter()
                 .map(|r| (normalize_mac_path(&r.mac_prefix), normalize_windows_path(&r.windows_prefix)))
@@ -227,41 +279,54 @@ pub fn translate_path(
                 .collect();
             sorted.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
-            for (mac_pre, win_pre) in sorted {
-                if norm == mac_pre {
-                    return Some(win_pre);
-                }
-                let prefix_with_slash = if mac_pre == "/" {
-                    "/".to_string()
-                } else {
-                    format!("{mac_pre}/")
-                };
-                if norm.starts_with(&prefix_with_slash) {
-                    let rel = &norm[prefix_with_slash.len()..];
-                    if rel.split('/').any(|seg| seg == "..") {
-                        continue;
-                    }
-                    if rel.is_empty() {
-                        return Some(win_pre);
-                    }
-                    let joined = if win_pre.ends_with('/') {
-                        format!("{win_pre}{rel}")
+            let match_mac_rules = |case_insensitive: bool| -> Option<String> {
+                let hay = if case_insensitive { &norm_lower } else { &norm };
+                for (mac_pre, win_pre) in &sorted {
+                    let pre_cmp = if case_insensitive {
+                        mac_pre.to_ascii_lowercase()
                     } else {
-                        format!("{win_pre}/{rel}")
+                        mac_pre.clone()
                     };
-                    return Some(joined);
+                    if hay == &pre_cmp {
+                        return Some(win_pre.clone());
+                    }
+                    let prefix_with_slash = if pre_cmp == "/" {
+                        "/".to_string()
+                    } else {
+                        format!("{pre_cmp}/")
+                    };
+                    if hay.starts_with(&prefix_with_slash) {
+                        let rel = &norm[prefix_with_slash.len()..];
+                        if rel.split('/').any(|seg| seg == "..") {
+                            continue;
+                        }
+                        if rel.is_empty() {
+                            return Some(win_pre.clone());
+                        }
+                        let joined = if win_pre.ends_with('/') {
+                            format!("{win_pre}{rel}")
+                        } else {
+                            format!("{win_pre}/{rel}")
+                        };
+                        return Some(joined);
+                    }
                 }
-            }
-            None
+                None
+            };
+
+            match_mac_rules(false).or_else(|| match_mac_rules(true))
         }
         _ => None,
     }
 }
 
-/// Extract the top-level Windows drive (`E:/`) or macOS external volume (`/Volumes/MyDisk`) prefix
+/// Extract the top-level Windows drive (`E:/`), UNC share (`//NAS/Photos`), or macOS external volume (`/Volumes/MyDisk`) prefix
 /// from a raw absolute path, suitable as a suggested mapping rule prefix.
 pub fn extract_drive_or_volume_prefix(raw_path: &str) -> Option<String> {
     let trimmed = raw_path.trim();
+    if let Some((server, share, _)) = parse_windows_unc_root(trimmed) {
+        return Some(format!("//{server}/{share}"));
+    }
     if is_windows_abs_path(trimmed) {
         let drive = trimmed.as_bytes()[0].to_ascii_uppercase() as char;
         return Some(format!("{drive}:/"));
@@ -292,18 +357,23 @@ pub fn is_prefix_mapped(prefix: &str, target_os: TargetOs, rules: &[PathMappingR
     match (src_os, target_os) {
         (TargetOs::Windows, TargetOs::MacOs) => {
             let norm = normalize_windows_path(prefix).to_ascii_lowercase();
+            let with_slash = if norm.ends_with('/') {
+                norm.clone()
+            } else {
+                format!("{norm}/")
+            };
             rules.iter().any(|r| {
                 let w = normalize_windows_path(&r.windows_prefix).to_ascii_lowercase();
                 is_windows_abs_path(&w)
                     && is_mac_abs_path(&normalize_mac_path(&r.mac_prefix))
-                    && (w == norm || w.starts_with(&norm))
+                    && (w == norm || w.starts_with(&with_slash))
             })
         }
         (TargetOs::MacOs, TargetOs::Windows) => {
-            let norm = normalize_mac_path(prefix);
+            let norm = normalize_mac_path(prefix).to_ascii_lowercase();
             let with_slash = format!("{norm}/");
             rules.iter().any(|r| {
-                let m = normalize_mac_path(&r.mac_prefix);
+                let m = normalize_mac_path(&r.mac_prefix).to_ascii_lowercase();
                 is_mac_abs_path(&m)
                     && is_windows_abs_path(&normalize_windows_path(&r.windows_prefix))
                     && (m == norm || m.starts_with(&with_slash))

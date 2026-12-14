@@ -1,15 +1,23 @@
 package ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -21,7 +29,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -35,6 +45,8 @@ import io.github.suqi8.coui.kmp.basic.IconButton
 import io.github.suqi8.coui.kmp.basic.Scaffold
 import io.github.suqi8.coui.kmp.basic.SnackbarHost
 import io.github.suqi8.coui.kmp.basic.SnackbarHostState
+import io.github.suqi8.coui.kmp.basic.Text
+import io.github.suqi8.coui.kmp.blur.MaterialBlurDefaults
 import io.github.suqi8.coui.kmp.blur.layerBackdrop
 import io.github.suqi8.coui.kmp.effect.LocalMaterialBackdrop
 import io.github.suqi8.coui.kmp.icon.COUIIcons
@@ -47,6 +59,10 @@ import io.github.suqi8.coui.kmp.icon.extended.Recent
 import io.github.suqi8.coui.kmp.icon.extended.Refresh
 import io.github.suqi8.coui.kmp.icon.extended.Settings
 import io.github.suqi8.coui.kmp.icon.extended.UploadCloud
+import io.github.suqi8.coui.kmp.layout.DialogButtonBar
+import io.github.suqi8.coui.kmp.layout.DialogButtonBarAction
+import io.github.suqi8.coui.kmp.layout.DialogDefaults
+import io.github.suqi8.coui.kmp.overlay.OverlayDialog
 import io.github.suqi8.coui.kmp.theme.COUITheme
 import io.github.suqi8.coui.kmp.theme.ColorSchemeMode
 import io.github.suqi8.coui.kmp.theme.TextStyles
@@ -69,6 +85,11 @@ private enum class AppTab(val label: String, val icon: ImageVector) {
     Activity("动态", COUIIcons.Recent),
     Backups("回滚", COUIIcons.Backup),
     Settings("设置", COUIIcons.Settings),
+}
+
+private enum class BatchConfirmAction {
+    Push,
+    Pull,
 }
 
 private fun textStylesWithFont(fontFamily: FontFamily?): TextStyles {
@@ -100,8 +121,13 @@ private fun textStylesWithFont(fontFamily: FontFamily?): TextStyles {
 
 @Composable
 fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
+    val initialThemeMode = remember {
+        TauriBridge.getPref("theme_mode")
+            .takeIf { it == "light" || it == "dark" || it == "system" }
+            ?: "system"
+    }
     var status by remember { mutableStateOf(DaemonStatusSnapshot()) }
-    var localCfg by remember { mutableStateOf(LocalConfig()) }
+    var localCfg by remember { mutableStateOf(LocalConfig(themeMode = initialThemeMode)) }
     var hubCfg by remember { mutableStateOf(HubConfig()) }
     var mappingChecks by remember { mutableStateOf<Map<String, MappingCheckResult>>(emptyMap()) }
     var mountedVolumes by remember { mutableStateOf<List<MountedVolumeInfo>>(emptyList()) }
@@ -114,9 +140,22 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
     var pendingQuickMapPrefix by remember { mutableStateOf<String?>(null) }
     var searchFocusTick by remember { mutableStateOf(0) }
     var escapeTick by remember { mutableStateOf(0) }
+    var selectAllTick by remember { mutableStateOf(0) }
     var documentVisible by remember { mutableStateOf(TauriBridge.isDocumentVisible()) }
     var projectsOverlayOpen by remember { mutableStateOf(false) }
     var settingsOverlayOpen by remember { mutableStateOf(false) }
+    var activityOverlayOpen by remember { mutableStateOf(false) }
+    var backupsOverlayOpen by remember { mutableStateOf(false) }
+    var batchConfirmAction by remember { mutableStateOf<BatchConfirmAction?>(null) }
+
+    fun isAnyPageOverlayOpen(): Boolean =
+        projectsOverlayOpen || settingsOverlayOpen || activityOverlayOpen || backupsOverlayOpen
+
+    fun isAnyOverlayOpen(): Boolean = isAnyPageOverlayOpen() || batchConfirmAction != null
+
+    LaunchedEffect(localCfg.themeMode) {
+        TauriBridge.setPref("theme_mode", localCfg.themeMode)
+    }
 
     val pagerState = rememberPagerState(pageCount = { AppTab.entries.size })
     val snackbarHostState = remember { SnackbarHostState() }
@@ -262,9 +301,14 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
         val shortcutId = TauriBridge.listenShortcuts { action ->
             when (action) {
                 "focus_search" -> {
-                    if (!projectsOverlayOpen && !settingsOverlayOpen) {
+                    if (!isAnyOverlayOpen()) {
                         scope.launch { pagerState.animateScrollToPage(AppTab.Projects.ordinal) }
                         searchFocusTick += 1
+                    }
+                }
+                "select_all" -> {
+                    if (pagerState.currentPage == AppTab.Projects.ordinal && !isAnyOverlayOpen()) {
+                        selectAllTick += 1
                     }
                 }
                 "sync_now" -> triggerSync()
@@ -275,10 +319,20 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                     scope.launch { TauriBridge.hideMainWindow() }
                 }
                 "escape" -> {
-                    if (selectionMode) {
-                        exitSelectionMode()
+                    when {
+                        batchConfirmAction != null -> {
+                            batchConfirmAction = null
+                        }
+                        isAnyPageOverlayOpen() -> {
+                            escapeTick += 1
+                        }
+                        selectionMode -> {
+                            exitSelectionMode()
+                        }
+                        else -> {
+                            escapeTick += 1
+                        }
                     }
-                    escapeTick += 1
                 }
             }
         }
@@ -336,6 +390,43 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                             SyncProgressBanner(progress = p)
                         }
                     }
+                    val selectionHint = when {
+                        !selectionMode -> null
+                        status.pixcakeRunning -> "像素蛋糕运行中，无法执行推送或拉取"
+                        selectedProjects.isNotEmpty() && pushableSelected.isEmpty() && pullableSelected.isEmpty() ->
+                            "已选 ${selectedProjects.size} 项均不可批量推送或拉取（冲突项需单独处理）"
+                        selectedProjects.isNotEmpty() &&
+                            (pushableSelected.size < selectedProjects.size || pullableSelected.size < selectedProjects.size) ->
+                            "已选 ${selectedProjects.size} 项 · 可推送 ${pushableSelected.size} 项 · 可拉取 ${pullableSelected.size} 项"
+                        else -> null
+                    }
+                    AnimatedVisibility(visible = selectionHint != null) {
+                        selectionHint?.let { hint ->
+                            val colors = COUITheme.colorScheme
+                            val warnColor = if (status.pixcakeRunning) colors.orange else colors.labelSecondary
+                            Box(
+                                modifier = Modifier
+                                    .padding(horizontal = 16.dp)
+                                    .padding(bottom = 8.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (status.pixcakeRunning) {
+                                            colors.orange.copy(alpha = if (colors.isDark) 0.18f else 0.12f)
+                                        } else {
+                                            colors.cardBackground.copy(alpha = 0.92f)
+                                        },
+                                    )
+                                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = hint,
+                                    style = COUITheme.textStyles.bodyXS,
+                                    color = warnColor,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
                     CompositionLocalProvider(LocalMaterialBackdrop provides barMaterialBackdrop) {
                         Box(
                             modifier = Modifier.fillMaxWidth(),
@@ -349,18 +440,38 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                         modifier = Modifier.size(56.dp),
                                         contentAlignment = Alignment.Center,
                                     ) {
+                                        val colors = COUITheme.colorScheme
                                         IconButton(
                                             onClick = { triggerSync() },
                                             enabled = !busy,
-                                            backgroundColor = COUITheme.colorScheme.primary,
+                                            backgroundColor = if (busy) {
+                                                colors.primary.copy(alpha = 0.72f)
+                                            } else {
+                                                colors.primary
+                                            },
                                             cornerRadius = 28.dp,
                                             minWidth = 56.dp,
                                             minHeight = 56.dp,
                                         ) {
+                                            val iconModifier = if (busy) {
+                                                val transition = rememberInfiniteTransition()
+                                                val rotation by transition.animateFloat(
+                                                    initialValue = 0f,
+                                                    targetValue = 360f,
+                                                    animationSpec = infiniteRepeatable(
+                                                        animation = tween(durationMillis = 900, easing = LinearEasing),
+                                                        repeatMode = RepeatMode.Restart,
+                                                    ),
+                                                )
+                                                Modifier.graphicsLayer { rotationZ = rotation }
+                                            } else {
+                                                Modifier
+                                            }
                                             Icon(
                                                 imageVector = COUIIcons.Refresh,
-                                                contentDescription = "立即同步",
-                                                tint = COUITheme.colorScheme.labelOnColor,
+                                                contentDescription = if (busy) "正在同步" else "立即同步",
+                                                tint = colors.labelOnColor,
+                                                modifier = iconModifier,
                                             )
                                         }
                                     }
@@ -431,50 +542,32 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                 )
                                 FloatingEditToolbarItem(
                                     onClick = {
-                                        val refs = pushableSelected.map { Triple(it.account, it.projectId, it.name) }
-                                        if (refs.isEmpty() || busy) return@FloatingEditToolbarItem
-                                        scope.launch {
-                                            busy = true
-                                            TauriBridge.batchPushProjects(refs)
-                                                .onSuccess { msg ->
-                                                    exitSelectionMode()
-                                                    snackbarHostState.showSnackbar(msg)
-                                                    refreshAll(clearCoverFailures = true)
-                                                }
-                                                .onFailure {
-                                                    snackbarHostState.showSnackbar("批量推送失败：${it.message}")
-                                                    refreshAll()
-                                                }
-                                            syncProgress = null
-                                            busy = false
+                                        if (busy || status.pixcakeRunning || pushableSelected.isEmpty()) {
+                                            return@FloatingEditToolbarItem
                                         }
+                                        batchConfirmAction = BatchConfirmAction.Push
                                     },
                                     icon = COUIIcons.UploadCloud,
-                                    label = "批量推送",
+                                    label = if (pushableSelected.isNotEmpty()) {
+                                        "推送 (${pushableSelected.size})"
+                                    } else {
+                                        "批量推送"
+                                    },
                                     enabled = !busy && !status.pixcakeRunning && pushableSelected.isNotEmpty(),
                                 )
                                 FloatingEditToolbarItem(
                                     onClick = {
-                                        val refs = pullableSelected.map { Triple(it.account, it.projectId, it.name) }
-                                        if (refs.isEmpty() || busy) return@FloatingEditToolbarItem
-                                        scope.launch {
-                                            busy = true
-                                            TauriBridge.batchPullProjects(refs)
-                                                .onSuccess { msg ->
-                                                    exitSelectionMode()
-                                                    snackbarHostState.showSnackbar(msg)
-                                                    refreshAll(clearCoverFailures = true)
-                                                }
-                                                .onFailure {
-                                                    snackbarHostState.showSnackbar("批量拉取失败：${it.message}")
-                                                    refreshAll()
-                                                }
-                                            syncProgress = null
-                                            busy = false
+                                        if (busy || status.pixcakeRunning || pullableSelected.isEmpty()) {
+                                            return@FloatingEditToolbarItem
                                         }
+                                        batchConfirmAction = BatchConfirmAction.Pull
                                     },
                                     icon = COUIIcons.Download,
-                                    label = "批量拉取",
+                                    label = if (pullableSelected.isNotEmpty()) {
+                                        "拉取 (${pullableSelected.size})"
+                                    } else {
+                                        "批量拉取"
+                                    },
                                     enabled = !busy && !status.pixcakeRunning && pullableSelected.isNotEmpty(),
                                 )
                             }
@@ -491,6 +584,7 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
             ) {
                 CompositionLocalProvider(
                     LocalHostBottomPadding provides (innerPadding.calculateBottomPadding() + 12.dp),
+                    LocalPageBackdrop provides shellBackdrop,
                 ) {
                     HorizontalPager(
                         state = pagerState,
@@ -503,10 +597,13 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                 busy = busy,
                                 syncProgress = syncProgress,
                                 errorBanner = errorBanner,
+                                syncHubDir = localCfg.syncHubDir,
+                                mappingsCount = hubCfg.mappings.size,
                                 selectionMode = selectionMode,
                                 selectedKeys = selectedKeys,
                                 searchFocusTick = searchFocusTick,
                                 escapeTick = escapeTick,
+                                selectAllTick = selectAllTick,
                                 listState = projectsListState,
                                 onOverlayOpenChanged = { projectsOverlayOpen = it },
                                 onEnterSelection = { initialKey ->
@@ -516,6 +613,9 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                 onExitSelection = { exitSelectionMode() },
                                 onToggleSelect = { key ->
                                     selectedKeys = if (key in selectedKeys) selectedKeys - key else selectedKeys + key
+                                },
+                                onSelectKeys = { keys ->
+                                    selectedKeys = keys
                                 },
                                 onToggleSelectAll = { visibleKeys ->
                                     selectedKeys = if (visibleKeys.isNotEmpty() && visibleKeys.all { it in selectedKeys }) {
@@ -535,6 +635,9 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                                     snackbarHostState.showSnackbar(
                                                         if (it.autoSyncPaused) "已暂停后台自动同步" else "已恢复后台自动同步",
                                                     )
+                                                }
+                                                .onFailure {
+                                                    snackbarHostState.showSnackbar("切换暂停状态失败：${it.message}")
                                                 }
                                         }
                                     }
@@ -560,6 +663,7 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                                 snackbarHostState.showSnackbar("推送失败：${it.message}")
                                                 refreshAll()
                                             }
+                                        syncProgress = null
                                         busy = false
                                     }
                                 },
@@ -575,6 +679,7 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                                 snackbarHostState.showSnackbar("拉取失败：${it.message}")
                                                 refreshAll()
                                             }
+                                        syncProgress = null
                                         busy = false
                                     }
                                 },
@@ -586,14 +691,23 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                                 snackbarHostState.showSnackbar(msg)
                                                 refreshAll(clearCoverFailures = true)
                                             }
-                                            .onFailure { snackbarHostState.showSnackbar("处理冲突失败：${it.message}") }
+                                            .onFailure {
+                                                snackbarHostState.showSnackbar("处理冲突失败：${it.message}")
+                                                refreshAll()
+                                            }
+                                        syncProgress = null
                                         busy = false
                                     }
                                 },
-                                onRestoreRevision = { account, projectId, revId, allowMissing ->
+                                onRestoreRevision = { proj, revId, allowMissing ->
                                     scope.launch {
                                         busy = true
-                                        TauriBridge.restoreProjectRevision(account, projectId, revId, allowMissing)
+                                        TauriBridge.restoreProjectRevision(
+                                            proj.account,
+                                            proj.projectId,
+                                            revId,
+                                            allowMissing,
+                                        )
                                             .onSuccess { msg ->
                                                 snackbarHostState.showSnackbar(msg)
                                                 refreshAll(clearCoverFailures = true)
@@ -602,21 +716,28 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                                 snackbarHostState.showSnackbar("恢复历史版本失败：${it.message}")
                                                 refreshAll()
                                             }
+                                        syncProgress = null
                                         busy = false
                                     }
                                 },
-                                onOpenFolder = { path ->
+                                onQuickAddMapping = { prefix -> openQuickAddMapping(prefix) },
+                                onNavigateSettings = {
+                                    scope.launch { pagerState.animateScrollToPage(AppTab.Settings.ordinal) }
+                                },
+                                onOpenPath = { path ->
                                     scope.launch {
                                         TauriBridge.openPathInFinder(path)
                                             .onFailure { snackbarHostState.showSnackbar("打开目录失败：${it.message}") }
                                     }
                                 },
-                                onQuickAddMapping = { prefix -> openQuickAddMapping(prefix) },
                                 onCopyText = { text, label -> copyToClipboard(text, label) },
                             )
 
                             AppTab.Activity -> ActivityPage(
                                 status = status,
+                                busy = busy,
+                                escapeTick = escapeTick,
+                                onOverlayOpenChanged = { activityOverlayOpen = it },
                                 onSyncNow = { triggerSync() },
                                 onClearLogs = {
                                     scope.launch {
@@ -624,6 +745,9 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                             .onSuccess {
                                                 status = it
                                                 snackbarHostState.showSnackbar("已清空本地同步日志")
+                                            }
+                                            .onFailure {
+                                                snackbarHostState.showSnackbar("清空日志失败：${it.message}")
                                             }
                                     }
                                 },
@@ -640,6 +764,9 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                 backups = status.backups,
                                 storageStats = status.storageStats,
                                 pixcakeRunning = status.pixcakeRunning,
+                                busy = busy,
+                                escapeTick = escapeTick,
+                                onOverlayOpenChanged = { backupsOverlayOpen = it },
                                 onRollback = { item ->
                                     scope.launch {
                                         busy = true
@@ -649,13 +776,14 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                                 refreshAll(clearCoverFailures = true)
                                             }
                                             .onFailure { snackbarHostState.showSnackbar("回滚失败：${it.message}") }
+                                        syncProgress = null
                                         busy = false
                                     }
                                 },
-                                onPruneBackups = {
+                                onPruneBackups = { keepPerProject ->
                                     scope.launch {
                                         busy = true
-                                        TauriBridge.pruneBackups(3)
+                                        TauriBridge.pruneBackups(keepPerProject)
                                             .onSuccess { removed ->
                                                 snackbarHostState.showSnackbar("已清理 $removed 份旧备份")
                                                 refreshAll()
@@ -664,6 +792,7 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                         busy = false
                                     }
                                 },
+                                onCopyText = { text, label -> copyToClipboard(text, label) },
                             )
 
                             AppTab.Settings -> SettingsPage(
@@ -673,6 +802,8 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                                 mappingChecks = mappingChecks,
                                 mountedVolumes = mountedVolumes,
                                 reduceBlur = reduceBlur,
+                                busy = busy,
+                                escapeTick = escapeTick,
                                 pendingQuickMapPrefix = pendingQuickMapPrefix,
                                 onConsumeQuickMapPrefix = { pendingQuickMapPrefix = null },
                                 onOverlayOpenChanged = { settingsOverlayOpen = it },
@@ -718,6 +849,93 @@ fun PixCakeSyncApp(fontFamily: FontFamily? = null) {
                         }
                     }
                 }
+            }
+        }
+
+        CompositionLocalProvider(LocalPageBackdrop provides shellBackdrop) {
+            val pendingBatch = batchConfirmAction
+            val batchTargets = when (pendingBatch) {
+                BatchConfirmAction.Push -> pushableSelected
+                BatchConfirmAction.Pull -> pullableSelected
+                null -> emptyList()
+            }
+            LaunchedEffect(pendingBatch, batchTargets.size) {
+                if (pendingBatch != null && batchTargets.isEmpty()) {
+                    batchConfirmAction = null
+                }
+            }
+            val skippedCount = (selectedProjects.size - batchTargets.size).coerceAtLeast(0)
+            val blur = panelBlur(MaterialBlurDefaults::dialog)
+            val confirmTitle = when (pendingBatch) {
+                BatchConfirmAction.Push -> "确认批量推送 ${batchTargets.size} 个项目？"
+                BatchConfirmAction.Pull -> "确认批量拉取 ${batchTargets.size} 个项目？"
+                null -> ""
+            }
+            val confirmSummary = when (pendingBatch) {
+                BatchConfirmAction.Push -> buildString {
+                    append("将把所选 ${batchTargets.size} 个本地项目推送到 Sync Hub 并更新远端最新版本。")
+                    if (skippedCount > 0) {
+                        append("已自动跳过 $skippedCount 个不可推送的项目（无本地数据或存在冲突）。")
+                    }
+                }
+                BatchConfirmAction.Pull -> buildString {
+                    append("将从 Sync Hub 拉取 ${batchTargets.size} 个项目的远端版本并覆盖本地项目数据库（入库前会自动创建可回滚备份）。")
+                    if (skippedCount > 0) {
+                        append("已自动跳过 $skippedCount 个不可拉取的项目（无远端版本或存在冲突）。")
+                    }
+                }
+                null -> ""
+            }
+            OverlayDialog(
+                show = pendingBatch != null && batchTargets.isNotEmpty(),
+                title = confirmTitle,
+                summary = confirmSummary,
+                backgroundModifier = blur?.backgroundModifier ?: Modifier,
+                backgroundColor = blur?.backgroundColor ?: DialogDefaults.backgroundColor(),
+                materialStroke = blur != null,
+                onDismissRequest = { batchConfirmAction = null },
+            ) {
+                DialogButtonBar(
+                    negative = DialogButtonBarAction("取消", onClick = { batchConfirmAction = null }),
+                    positive = DialogButtonBarAction(
+                        text = if (pendingBatch == BatchConfirmAction.Push) "确认推送" else "确认拉取",
+                        recommended = true,
+                        onClick = {
+                            val action = pendingBatch ?: return@DialogButtonBarAction
+                            val refs = batchTargets.map { Triple(it.account, it.projectId, it.name) }
+                            batchConfirmAction = null
+                            if (refs.isEmpty() || busy) return@DialogButtonBarAction
+                            scope.launch {
+                                busy = true
+                                if (action == BatchConfirmAction.Push) {
+                                    TauriBridge.batchPushProjects(refs)
+                                        .onSuccess { msg ->
+                                            exitSelectionMode()
+                                            snackbarHostState.showSnackbar(msg)
+                                            refreshAll(clearCoverFailures = true)
+                                        }
+                                        .onFailure {
+                                            snackbarHostState.showSnackbar("批量推送失败：${it.message}")
+                                            refreshAll()
+                                        }
+                                } else {
+                                    TauriBridge.batchPullProjects(refs)
+                                        .onSuccess { msg ->
+                                            exitSelectionMode()
+                                            snackbarHostState.showSnackbar(msg)
+                                            refreshAll(clearCoverFailures = true)
+                                        }
+                                        .onFailure {
+                                            snackbarHostState.showSnackbar("批量拉取失败：${it.message}")
+                                            refreshAll()
+                                        }
+                                }
+                                syncProgress = null
+                                busy = false
+                            }
+                        },
+                    ),
+                )
             }
         }
         }

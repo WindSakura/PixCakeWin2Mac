@@ -1,28 +1,178 @@
 use pixcake_core::config::{
-    current_os_name, load_hub_config, load_local_config, save_hub_config, save_local_config,
-    HubConfig, LocalConfig, PathMappingRule,
+    current_os_name, load_local_config, mutate_hub_config, save_local_config, HubConfig,
+    LocalConfig, PathMappingRule,
 };
 use pixcake_core::daemon::{DaemonStatusSnapshot, SyncEngineService, SyncProgressEvent};
 use pixcake_core::hub::{
-    inspect_project_detail, pull_project_from_hub, push_project_to_hub,
-    resolve_conflict as core_resolve_conflict, restore_project_revision as core_restore_revision,
-    rollback_backup_and_sync_state, ConflictResolution, ProjectDetailInfo,
+    hub_project_dir, inspect_project_detail, pull_project_from_hub, push_project_to_hub,
+    resolve_conflict as core_resolve_conflict, restore_project_revision_and_sync_state,
+    rollback_backup_and_sync_state, ConflictResolution, HubProjectHead, ProjectDetailInfo,
 };
 use pixcake_core::paths::{
     is_mac_abs_path, is_windows_abs_path, normalize_mac_path, normalize_windows_path,
     reject_symlink,
 };
+use pixcake_core::snapshot::ImportJournalState;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::UNIX_EPOCH;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
-static COVER_THUMB_CACHE: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
+const COVER_MEM_CACHE_CAP: usize = 256;
+const COVER_DISK_CACHE_MAX_FILES: usize = 400;
+const COVER_DISK_CACHE_TRIM_TO: usize = 360;
+
+struct CoverLruCache {
+    map: HashMap<String, Vec<u8>>,
+    order: VecDeque<String>,
+}
+
+impl CoverLruCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::with_capacity(COVER_MEM_CACHE_CAP),
+            order: VecDeque::with_capacity(COVER_MEM_CACHE_CAP),
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<Vec<u8>> {
+        let val = self.map.get(key)?.clone();
+        self.touch(key);
+        Some(val)
+    }
+
+    fn insert(&mut self, key: String, value: Vec<u8>) {
+        if self.map.contains_key(&key) {
+            self.map.insert(key.clone(), value);
+            self.touch(&key);
+            return;
+        }
+        while self.map.len() >= COVER_MEM_CACHE_CAP {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, value);
+    }
+
+    fn touch(&mut self, key: &str) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            if pos + 1 != self.order.len() {
+                if let Some(k) = self.order.remove(pos) {
+                    self.order.push_back(k);
+                }
+            }
+        }
+    }
+}
+
+static COVER_THUMB_CACHE: LazyLock<Mutex<CoverLruCache>> =
+    LazyLock::new(|| Mutex::new(CoverLruCache::new()));
+static COVER_DISK_PRUNE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+fn fnv1a_64_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &byte in input.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn write_cover_disk_cache(cache_dir: &Path, hash_hex: &str, disk_file: &Path, bytes: &[u8]) {
+    if fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let tmp_file = cache_dir.join(format!(".{hash_hex}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    if fs::write(&tmp_file, bytes).is_err() {
+        let _ = fs::remove_file(&tmp_file);
+        return;
+    }
+    if fs::rename(&tmp_file, disk_file).is_err() {
+        let _ = fs::remove_file(&tmp_file);
+        return;
+    }
+    prune_cover_disk_cache(cache_dir);
+}
+
+fn prune_cover_disk_cache(cache_dir: &Path) {
+    let Ok(_guard) = COVER_DISK_PRUNE_LOCK.try_lock() else {
+        return;
+    };
+    let Ok(rd) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    let entries: Vec<fs::DirEntry> = rd
+        .flatten()
+        .filter(|e| {
+            e.path()
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("jpg"))
+                .unwrap_or(false)
+        })
+        .collect();
+    if entries.len() <= COVER_DISK_CACHE_MAX_FILES {
+        return;
+    }
+    let mut dated: Vec<(u64, PathBuf)> = entries
+        .into_iter()
+        .map(|e| {
+            let mtime = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (mtime, e.path())
+        })
+        .collect();
+    dated.sort_unstable_by_key(|(mtime, _)| *mtime);
+    let remove_count = dated.len().saturating_sub(COVER_DISK_CACHE_TRIM_TO);
+    for (_, path) in dated.into_iter().take(remove_count) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn quick_project_label(hub_dir: &str, account: &str, project_id: i64) -> String {
+    if !hub_dir.trim().is_empty() {
+        let head_file = hub_project_dir(Path::new(hub_dir), account, project_id).join("head.json");
+        if let Ok(raw) = fs::read_to_string(&head_file) {
+            if let Ok(head) = serde_json::from_str::<HubProjectHead>(&raw) {
+                let name = head.project_name.trim();
+                if !name.is_empty() {
+                    return name.to_string();
+                }
+            }
+        }
+    }
+    format!("项目 {project_id}")
+}
+
+fn quick_rollback_target(journal_dir: &Path) -> (Option<i64>, String) {
+    let state_file = journal_dir.join("state.json");
+    if let Ok(raw) = fs::read_to_string(&state_file) {
+        if let Ok(st) = serde_json::from_str::<ImportJournalState>(&raw) {
+            let name = st.project_name.trim();
+            let label = if name.is_empty() {
+                format!("项目 {}", st.project_id)
+            } else {
+                name.to_string()
+            };
+            return (Some(st.project_id), label);
+        }
+    }
+    (None, "回滚备份".to_string())
+}
 
 pub struct AppState {
     pub service: Arc<SyncEngineService>,
@@ -94,13 +244,20 @@ impl Drop for ProgressGuard<'_> {
 }
 
 #[tauri::command]
-pub async fn get_status(state: State<'_, AppState>) -> Result<DaemonStatusSnapshot, String> {
+pub async fn get_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DaemonStatusSnapshot, String> {
     let svc = state.service.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         svc.get_status_snapshot().map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    if let Ok(snap) = &res {
+        crate::refresh_tray_status(&app, snap);
+    }
+    res
 }
 
 #[tauri::command]
@@ -112,6 +269,7 @@ pub fn get_configs(state: State<'_, AppState>) -> Result<FullConfigPayload, Stri
 
 #[tauri::command]
 pub fn save_configs(
+    app: AppHandle,
     state: State<'_, AppState>,
     mut local: LocalConfig,
     mut hub: HubConfig,
@@ -143,7 +301,7 @@ pub fn save_configs(
         rule.mac_prefix = normalize_mac_path(&rule.mac_prefix);
         if !is_windows_abs_path(&rule.windows_prefix) {
             return Err(format!(
-                "映射「{}」的 Windows 前缀无效（需以盘符开头，如 V:/）：{}",
+                "映射「{}」的 Windows 前缀无效（需为盘符或 UNC 路径，如 V:/ 或 //NAS/Photos）：{}",
                 rule.label, rule.windows_prefix
             ));
         }
@@ -160,14 +318,35 @@ pub fn save_configs(
     hub.updated_by = local.device_name.clone();
 
     save_local_config(&state.service.paths, &local).map_err(|e| e.to_string())?;
-    if !local.sync_hub_dir.trim().is_empty() {
-        save_hub_config(Path::new(&local.sync_hub_dir), &hub).map_err(|e| e.to_string())?;
-    }
+    let merged_hub = if !local.sync_hub_dir.trim().is_empty() {
+        let mappings = hub.mappings;
+        let selection_mode = hub.selection_mode;
+        let include_originals = hub.include_originals;
+        let max_snapshots_per_project = hub.max_snapshots_per_project;
+        let updated_utc = hub.updated_utc;
+        let updated_by = hub.updated_by;
+        mutate_hub_config(Path::new(&local.sync_hub_dir), |disk_hub| {
+            disk_hub.mappings = mappings;
+            disk_hub.selection_mode = selection_mode;
+            disk_hub.include_originals = include_originals;
+            disk_hub.max_snapshots_per_project = max_snapshots_per_project;
+            disk_hub.updated_utc = updated_utc;
+            disk_hub.updated_by = updated_by;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?
+    } else {
+        hub
+    };
     state.service.clear_all_failures();
     state
         .service
         .log("info", "配置已更新并同步至 Sync Hub");
-    Ok(FullConfigPayload { local, hub })
+    crate::spawn_tray_refresh(app, state.service.clone());
+    Ok(FullConfigPayload {
+        local,
+        hub: merged_hub,
+    })
 }
 
 #[tauri::command]
@@ -195,17 +374,25 @@ pub fn set_autostart(state: State<'_, AppState>, enabled: bool) -> Result<bool, 
 }
 
 #[tauri::command]
-pub async fn trigger_sync_now(state: State<'_, AppState>) -> Result<DaemonStatusSnapshot, String> {
+pub async fn trigger_sync_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DaemonStatusSnapshot, String> {
     let svc = state.service.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         svc.run_sync_cycle(true).map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    if let Ok(snap) = &res {
+        crate::refresh_tray_status(&app, snap);
+    }
+    res
 }
 
 #[tauri::command]
 pub fn set_auto_sync_paused(
+    app: AppHandle,
     state: State<'_, AppState>,
     paused: bool,
 ) -> Result<DaemonStatusSnapshot, String> {
@@ -220,14 +407,17 @@ pub fn set_auto_sync_paused(
             "已恢复后台自动同步"
         },
     );
-    state
+    let snap = state
         .service
         .get_status_snapshot()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    crate::refresh_tray_status(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
 pub fn set_project_auto_sync(
+    app: AppHandle,
     state: State<'_, AppState>,
     project_id: i64,
     enabled: bool,
@@ -235,14 +425,17 @@ pub fn set_project_auto_sync(
 ) -> Result<DaemonStatusSnapshot, String> {
     let local = load_local_config(&state.service.paths).map_err(|e| e.to_string())?;
     let hub_dir = PathBuf::from(&local.sync_hub_dir);
-    let mut hub = load_hub_config(&hub_dir).map_err(|e| e.to_string())?;
-    if let Some(acc) = account.as_deref().filter(|s| !s.trim().is_empty()) {
-        hub.set_project_auto_sync_for(acc, project_id, enabled);
-    } else {
-        hub.set_project_auto_sync(project_id, enabled);
-    }
-    hub.updated_by = local.device_name.clone();
-    save_hub_config(&hub_dir, &hub).map_err(|e| e.to_string())?;
+    let device_name = local.device_name;
+    mutate_hub_config(&hub_dir, |hub| {
+        if let Some(acc) = account.as_deref().filter(|s| !s.trim().is_empty()) {
+            hub.set_project_auto_sync_for(acc, project_id, enabled);
+        } else {
+            hub.set_project_auto_sync(project_id, enabled);
+        }
+        hub.updated_by = device_name;
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
     state.service.log(
         "info",
         format!(
@@ -250,14 +443,17 @@ pub fn set_project_auto_sync(
             if enabled { "开启" } else { "关闭" }
         ),
     );
-    state
+    let snap = state
         .service
         .get_status_snapshot()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    crate::refresh_tray_status(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
 pub fn batch_set_project_auto_sync(
+    app: AppHandle,
     state: State<'_, AppState>,
     project_ids: Vec<i64>,
     enabled: bool,
@@ -269,26 +465,30 @@ pub fn batch_set_project_auto_sync(
     }
     let local = load_local_config(&state.service.paths).map_err(|e| e.to_string())?;
     let hub_dir = PathBuf::from(&local.sync_hub_dir);
-    let mut hub = load_hub_config(&hub_dir).map_err(|e| e.to_string())?;
-    let count = if let Some(refs) = items.filter(|v| !v.is_empty()) {
-        let mut seen = std::collections::HashSet::new();
-        for item in &refs {
-            if seen.insert((item.account.clone(), item.project_id)) {
-                hub.set_project_auto_sync_for(&item.account, item.project_id, enabled);
+    let device_name = local.device_name;
+    let mut count = 0usize;
+    mutate_hub_config(&hub_dir, |hub| {
+        count = if let Some(refs) = items.filter(|v| !v.is_empty()) {
+            let mut seen = std::collections::HashSet::new();
+            for item in &refs {
+                if seen.insert((item.account.clone(), item.project_id)) {
+                    hub.set_project_auto_sync_for(&item.account, item.project_id, enabled);
+                }
             }
-        }
-        seen.len()
-    } else {
-        let mut unique_ids = project_ids;
-        unique_ids.sort_unstable();
-        unique_ids.dedup();
-        for pid in &unique_ids {
-            hub.set_project_auto_sync(*pid, enabled);
-        }
-        unique_ids.len()
-    };
-    hub.updated_by = local.device_name.clone();
-    save_hub_config(&hub_dir, &hub).map_err(|e| e.to_string())?;
+            seen.len()
+        } else {
+            let mut unique_ids = project_ids;
+            unique_ids.sort_unstable();
+            unique_ids.dedup();
+            for pid in &unique_ids {
+                hub.set_project_auto_sync(*pid, enabled);
+            }
+            unique_ids.len()
+        };
+        hub.updated_by = device_name;
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
     state.service.log(
         "info",
         format!(
@@ -297,14 +497,17 @@ pub fn batch_set_project_auto_sync(
             count
         ),
     );
-    state
+    let snap = state
         .service
         .get_status_snapshot()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    crate::refresh_tray_status(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
 pub async fn batch_push_projects(
+    app: AppHandle,
     state: State<'_, AppState>,
     items: Vec<ProjectRef>,
 ) -> Result<String, String> {
@@ -312,7 +515,7 @@ pub async fn batch_push_projects(
         return Err("请先选择至少一个项目".to_string());
     }
     let svc = state.service.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         svc.with_sync_lock(|| {
             pixcake_core::process::ensure_pixcake_closed().map_err(|e| e.to_string())?;
             let (local, hub) = svc.load_configs().map_err(|e| e.to_string())?;
@@ -392,11 +595,14 @@ pub async fn batch_push_projects(
         })
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    crate::spawn_tray_refresh(app, state.service.clone());
+    res
 }
 
 #[tauri::command]
 pub async fn batch_pull_projects(
+    app: AppHandle,
     state: State<'_, AppState>,
     items: Vec<ProjectRef>,
     allow_missing: Option<bool>,
@@ -406,7 +612,7 @@ pub async fn batch_pull_projects(
     }
     let allow_missing = allow_missing.unwrap_or(false);
     let svc = state.service.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         svc.with_sync_lock(|| {
             pixcake_core::process::ensure_pixcake_closed().map_err(|e| e.to_string())?;
             let (local, hub) = svc.load_configs().map_err(|e| e.to_string())?;
@@ -500,21 +706,39 @@ pub async fn batch_pull_projects(
         })
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    crate::spawn_tray_refresh(app, state.service.clone());
+    res
 }
 
 #[tauri::command]
 pub async fn push_project(
+    app: AppHandle,
     state: State<'_, AppState>,
     account: String,
     project_id: i64,
     force: bool,
 ) -> Result<String, String> {
     let svc = state.service.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         svc.with_sync_lock(|| {
             pixcake_core::process::ensure_pixcake_closed().map_err(|e| e.to_string())?;
             let (local, hub) = svc.load_configs().map_err(|e| e.to_string())?;
+            let project_name = quick_project_label(&local.sync_hub_dir, &account, project_id);
+            let _progress_guard = ProgressGuard {
+                svc: &svc,
+                operation: "push_project",
+                total: 1,
+            };
+            svc.emit_progress(SyncProgressEvent {
+                active: true,
+                operation: "push_project".into(),
+                current: 1,
+                total: 1,
+                project_id: Some(project_id),
+                project_name,
+                phase: "pushing".into(),
+            });
             match push_project_to_hub(&svc.paths, &local, &hub, &account, project_id, force) {
                 Ok(head) => {
                     svc.clear_failure(&account, project_id);
@@ -535,11 +759,14 @@ pub async fn push_project(
         })
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    crate::spawn_tray_refresh(app, state.service.clone());
+    res
 }
 
 #[tauri::command]
 pub async fn pull_project(
+    app: AppHandle,
     state: State<'_, AppState>,
     account: String,
     project_id: i64,
@@ -548,10 +775,25 @@ pub async fn pull_project(
 ) -> Result<String, String> {
     let allow_missing = allow_missing.unwrap_or(false);
     let svc = state.service.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         svc.with_sync_lock(|| {
             pixcake_core::process::ensure_pixcake_closed().map_err(|e| e.to_string())?;
             let (local, hub) = svc.load_configs().map_err(|e| e.to_string())?;
+            let project_name = quick_project_label(&local.sync_hub_dir, &account, project_id);
+            let _progress_guard = ProgressGuard {
+                svc: &svc,
+                operation: "pull_project",
+                total: 1,
+            };
+            svc.emit_progress(SyncProgressEvent {
+                active: true,
+                operation: "pull_project".into(),
+                current: 1,
+                total: 1,
+                project_id: Some(project_id),
+                project_name,
+                phase: "pulling".into(),
+            });
             match pull_project_from_hub(
                 &svc.paths,
                 &local,
@@ -588,18 +830,21 @@ pub async fn pull_project(
         })
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    crate::spawn_tray_refresh(app, state.service.clone());
+    res
 }
 
 #[tauri::command]
 pub async fn resolve_conflict(
+    app: AppHandle,
     state: State<'_, AppState>,
     account: String,
     project_id: i64,
     resolution: String,
 ) -> Result<String, String> {
     let svc = state.service.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         svc.with_sync_lock(|| {
             pixcake_core::process::ensure_pixcake_closed().map_err(|e| e.to_string())?;
             let (local, hub) = svc.load_configs().map_err(|e| e.to_string())?;
@@ -608,6 +853,21 @@ pub async fn resolve_conflict(
                 "use_remote" => ConflictResolution::UseRemote,
                 other => return Err(format!("未知冲突决策：{other}")),
             };
+            let project_name = quick_project_label(&local.sync_hub_dir, &account, project_id);
+            let _progress_guard = ProgressGuard {
+                svc: &svc,
+                operation: "resolve_conflict",
+                total: 1,
+            };
+            svc.emit_progress(SyncProgressEvent {
+                active: true,
+                operation: "resolve_conflict".into(),
+                current: 1,
+                total: 1,
+                project_id: Some(project_id),
+                project_name,
+                phase: "resolving".into(),
+            });
             let msg = core_resolve_conflict(
                 &svc.paths,
                 &local,
@@ -625,23 +885,42 @@ pub async fn resolve_conflict(
         })
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    crate::spawn_tray_refresh(app, state.service.clone());
+    res
 }
 
 #[tauri::command]
 pub async fn rollback_backup(
+    app: AppHandle,
     state: State<'_, AppState>,
     journal_dir: String,
 ) -> Result<String, String> {
     let svc = state.service.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         svc.with_sync_lock(|| {
             let (local, mut hub) = svc.load_configs().map_err(|e| e.to_string())?;
+            let journal_path = Path::new(&journal_dir);
+            let (project_id, project_name) = quick_rollback_target(journal_path);
+            let _progress_guard = ProgressGuard {
+                svc: &svc,
+                operation: "rollback",
+                total: 1,
+            };
+            svc.emit_progress(SyncProgressEvent {
+                active: true,
+                operation: "rollback".into(),
+                current: 1,
+                total: 1,
+                project_id,
+                project_name,
+                phase: "rolling_back".into(),
+            });
             let (st, disabled_auto) = rollback_backup_and_sync_state(
                 &svc.paths,
                 &local,
                 &mut hub,
-                Path::new(&journal_dir),
+                journal_path,
                 false,
             )
             .map_err(|e| e.to_string())?;
@@ -660,7 +939,9 @@ pub async fn rollback_backup(
         })
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    crate::spawn_tray_refresh(app, state.service.clone());
+    res
 }
 
 #[tauri::command]
@@ -734,32 +1015,12 @@ pub fn check_mappings(state: State<'_, AppState>) -> Result<Vec<MappingCheckResu
 #[tauri::command]
 pub fn auto_detect_mappings(state: State<'_, AppState>) -> Result<FullConfigPayload, String> {
     let (local, mut hub) = state.service.load_configs().map_err(|e| e.to_string())?;
-    let mut added = 0usize;
-    let mut add_if_missing = |label: &str, win: &str, mac: &str| {
-        let wn = normalize_windows_path(win);
-        let mn = normalize_mac_path(mac);
-        if !is_windows_abs_path(&wn) || !is_mac_abs_path(&mn) {
-            return;
-        }
-        let exists = hub
-            .mappings
-            .iter()
-            .any(|r| r.windows_prefix.eq_ignore_ascii_case(&wn) && r.mac_prefix == mn);
-        if !exists {
-            hub.mappings.push(PathMappingRule {
-                id: format!("auto-{}", uuid::Uuid::new_v4().simple()),
-                label: label.to_string(),
-                windows_prefix: wn,
-                mac_prefix: mn,
-            });
-            added += 1;
-        }
-    };
 
     // Dynamically inspect currently mounted disks & volume names using sysinfo (no hardcoded personal drives).
-    let disks = sysinfo::Disks::new_with_refreshed_list();
     #[cfg(target_os = "windows")]
-    {
+    let candidates: Vec<(String, String, String)> = {
+        let disks = sysinfo::Disks::new_with_refreshed_list();
+        let mut found = Vec::new();
         for disk in disks.list() {
             let mp = disk.mount_point().to_string_lossy().replace('\\', "/");
             let norm_mp = normalize_windows_path(&mp);
@@ -770,25 +1031,57 @@ pub fn auto_detect_mappings(state: State<'_, AppState>) -> Result<FullConfigPayl
             if vol_name.is_empty() || vol_name.contains('/') || vol_name.contains('\\') {
                 continue;
             }
-            let mac_guess = format!("/Volumes/{vol_name}");
+            let mac_guess = normalize_mac_path(&format!("/Volumes/{vol_name}"));
+            if !is_mac_abs_path(&mac_guess) {
+                continue;
+            }
             let label = format!("{vol_name} ({})", norm_mp.trim_end_matches('/'));
-            add_if_missing(&label, &norm_mp, &mac_guess);
+            found.push((label, norm_mp, mac_guess));
         }
-    }
+        found
+    };
+    #[cfg(not(target_os = "windows"))]
+    let candidates: Vec<(String, String, String)> = Vec::new();
 
-    #[cfg(target_os = "macos")]
-    {
-        // Only pair mounted /Volumes/<name> if we can match against existing unmapped Windows drive letters
-        // or leave user to confirm via folder picker rather than fabricating fake drive letters.
-        let _ = disks;
+    let merge_candidates = |target: &mut HubConfig, device_name: &str| -> usize {
+        let mut added = 0usize;
+        for (label, wn, mn) in &candidates {
+            let exists = target
+                .mappings
+                .iter()
+                .any(|r| r.windows_prefix.eq_ignore_ascii_case(wn) && r.mac_prefix == *mn);
+            if !exists {
+                target.mappings.push(PathMappingRule {
+                    id: format!("auto-{}", uuid::Uuid::new_v4().simple()),
+                    label: label.clone(),
+                    windows_prefix: wn.clone(),
+                    mac_prefix: mn.clone(),
+                });
+                added += 1;
+            }
+        }
+        if added > 0 {
+            target.updated_utc = chrono::Utc::now().to_rfc3339();
+            target.updated_by = device_name.to_string();
+        }
+        added
+    };
+
+    let mut added = 0usize;
+    if !candidates.is_empty() {
+        if !local.sync_hub_dir.trim().is_empty() {
+            let device_name = local.device_name.clone();
+            hub = mutate_hub_config(Path::new(&local.sync_hub_dir), |disk_hub| {
+                added = merge_candidates(disk_hub, &device_name);
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        } else {
+            added = merge_candidates(&mut hub, &local.device_name);
+        }
     }
 
     if added > 0 {
-        hub.updated_utc = chrono::Utc::now().to_rfc3339();
-        hub.updated_by = local.device_name.clone();
-        if !local.sync_hub_dir.trim().is_empty() {
-            save_hub_config(Path::new(&local.sync_hub_dir), &hub).map_err(|e| e.to_string())?;
-        }
         state.service.clear_all_failures();
         state
             .service
@@ -916,6 +1209,7 @@ pub async fn get_project_detail(
 /// Restore a specific historical Sync Hub revision into local PixCake with transactional backup.
 #[tauri::command]
 pub async fn restore_project_revision(
+    app: AppHandle,
     state: State<'_, AppState>,
     account: String,
     project_id: i64,
@@ -924,14 +1218,29 @@ pub async fn restore_project_revision(
 ) -> Result<String, String> {
     let allow_missing = allow_missing.unwrap_or(false);
     let svc = state.service.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         svc.with_sync_lock(|| {
             pixcake_core::process::ensure_pixcake_closed().map_err(|e| e.to_string())?;
-            let (local, hub) = svc.load_configs().map_err(|e| e.to_string())?;
-            let outcome = core_restore_revision(
+            let (local, mut hub) = svc.load_configs().map_err(|e| e.to_string())?;
+            let project_name = quick_project_label(&local.sync_hub_dir, &account, project_id);
+            let _progress_guard = ProgressGuard {
+                svc: &svc,
+                operation: "restore_revision",
+                total: 1,
+            };
+            svc.emit_progress(SyncProgressEvent {
+                active: true,
+                operation: "restore_revision".into(),
+                current: 1,
+                total: 1,
+                project_id: Some(project_id),
+                project_name,
+                phase: "restoring".into(),
+            });
+            let (outcome, disabled_auto_sync) = restore_project_revision_and_sync_state(
                 &svc.paths,
                 &local,
-                &hub,
+                &mut hub,
                 &account,
                 project_id,
                 &rev_id,
@@ -941,16 +1250,25 @@ pub async fn restore_project_revision(
             .map_err(|e| e.to_string())?;
             svc.clear_failure(&account, project_id);
             svc.invalidate_backup_cache();
-            let msg = format!(
-                "已将「{}」({}) 恢复至快照版本 {}",
-                outcome.report.project_name, project_id, rev_id
-            );
-            svc.log("success", &msg);
+            let msg = if disabled_auto_sync {
+                format!(
+                    "已将「{}」({}) 恢复至历史版本 {}，并自动关闭该项目的后台自动同步以防被远端新版覆盖",
+                    outcome.report.project_name, project_id, rev_id
+                )
+            } else {
+                format!(
+                    "已将「{}」({}) 恢复至快照版本 {}",
+                    outcome.report.project_name, project_id, rev_id
+                )
+            };
+            svc.log(if disabled_auto_sync { "warn" } else { "success" }, &msg);
             Ok(msg)
         })
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    crate::spawn_tray_refresh(app, state.service.clone());
+    res
 }
 
 static ALLOWED_COVER_ROOTS_CACHE: std::sync::OnceLock<
@@ -1006,18 +1324,32 @@ pub async fn load_project_cover(
         if !raw.is_file() {
             return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
         }
-        let ext_ok = raw
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| matches!(s.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "webp"))
-            .unwrap_or(false);
-        if !ext_ok {
-            return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
-        }
         let allowed_roots = cached_allowed_cover_roots(&service)?;
         let canon = fs::canonicalize(raw).map_err(|e| e.to_string())?;
         if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
             return Err("封面路径超出允许的目录范围".into());
+        }
+        let ext_ok = canon
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "jpg"
+                        | "jpeg"
+                        | "png"
+                        | "webp"
+                        | "bmp"
+                        | "gif"
+                        | "heic"
+                        | "heif"
+                        | "tif"
+                        | "tiff"
+                )
+            })
+            .unwrap_or(false);
+        if !ext_ok {
+            return Err("不支持的封面图片格式".into());
         }
         let meta = fs::metadata(&canon).map_err(|e| e.to_string())?;
         if meta.len() > 8 * 1024 * 1024 {
@@ -1030,36 +1362,50 @@ pub async fn load_project_cover(
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let cache_key = format!("{}|{}|{}", canon.display(), meta.len(), mtime);
-        let cache = COVER_THUMB_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Some(hit) = cache
+        if let Some(hit) = COVER_THUMB_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&cache_key)
-            .cloned()
         {
             return Ok(tauri::ipc::Response::new(hit));
         }
 
+        let hash_hex = fnv1a_64_hex(&cache_key);
+        let cache_dir = service.paths.app_dir.join("cover-cache");
+        let disk_file = cache_dir.join(format!("{hash_hex}.jpg"));
+        if let Ok(disk_bytes) = fs::read(&disk_file) {
+            if !disk_bytes.is_empty() {
+                COVER_THUMB_CACHE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key, disk_bytes.clone());
+                return Ok(tauri::ipc::Response::new(disk_bytes));
+            }
+        }
+
         let raw_bytes = fs::read(&canon).map_err(|e| e.to_string())?;
-        let compact_bytes = match image::load_from_memory(&raw_bytes) {
+        let (compact_bytes, encoded_jpeg) = match image::load_from_memory(&raw_bytes) {
             Ok(img) => {
-                let thumb = img.resize_to_fill(96, 96, image::imageops::FilterType::Triangle);
-                let mut out = Cursor::new(Vec::with_capacity(4096));
-                let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80);
+                let thumb = img.resize_to_fill(128, 128, image::imageops::FilterType::Triangle);
+                let mut out = Cursor::new(Vec::with_capacity(8192));
+                let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82);
                 if enc.encode_image(&thumb.to_rgb8()).is_ok() {
-                    out.into_inner()
+                    (out.into_inner(), true)
                 } else {
-                    raw_bytes
+                    (raw_bytes, false)
                 }
             }
-            Err(_) => raw_bytes,
+            Err(_) => (raw_bytes, false),
         };
 
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() > 256 {
-            guard.clear();
+        if encoded_jpeg {
+            write_cover_disk_cache(&cache_dir, &hash_hex, &disk_file, &compact_bytes);
         }
-        guard.insert(cache_key, compact_bytes.clone());
+
+        COVER_THUMB_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cache_key, compact_bytes.clone());
         Ok(tauri::ipc::Response::new(compact_bytes))
     })
     .await

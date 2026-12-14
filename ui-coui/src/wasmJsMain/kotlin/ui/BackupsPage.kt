@@ -1,6 +1,10 @@
 package ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -9,14 +13,20 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.suqi8.coui.kmp.basic.BasicComponent
 import io.github.suqi8.coui.kmp.basic.ButtonDefaults
@@ -44,12 +54,31 @@ internal fun BackupsPage(
     backups: List<BackupSummary>,
     storageStats: StorageStats,
     pixcakeRunning: Boolean,
+    busy: Boolean,
+    escapeTick: Int,
+    onOverlayOpenChanged: (Boolean) -> Unit,
     onRollback: (BackupSummary) -> Unit,
-    onPruneBackups: () -> Unit,
+    onPruneBackups: (keepPerProject: Int) -> Unit,
+    onCopyText: (String, String) -> Unit,
 ) {
     var rollbackTarget by remember { mutableStateOf<BackupSummary?>(null) }
     var showPruneConfirm by remember { mutableStateOf(false) }
+    var selectedKeepCount by remember { mutableStateOf(3) }
     val colors = COUITheme.colorScheme
+
+    LaunchedEffect(rollbackTarget, showPruneConfirm) {
+        onOverlayOpenChanged(rollbackTarget != null || showPruneConfirm)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onOverlayOpenChanged(false) }
+    }
+
+    LaunchedEffect(escapeTick) {
+        if (escapeTick > 0) {
+            rollbackTarget = null
+            showPruneConfirm = false
+        }
+    }
 
     CouiPage(
         title = "备份与回滚",
@@ -60,6 +89,7 @@ internal fun BackupsPage(
                 ToolbarTextButton(
                     text = "清理旧备份",
                     onClick = { showPruneConfirm = true },
+                    enabled = !busy,
                 )
             }
         },
@@ -69,22 +99,67 @@ internal fun BackupsPage(
             OverlayDialog(
                 show = showPruneConfirm,
                 title = "清理旧备份释放空间？",
-                summary = "将为每个项目保留最新 3 份安全回滚备份，并删除更早的备份与已回滚记录。",
+                summary = "将为每个项目保留最新 $selectedKeepCount 份安全回滚备份，并删除更早的备份与已回滚记录。",
                 backgroundModifier = blur?.backgroundModifier ?: Modifier,
                 backgroundColor = blur?.backgroundColor ?: DialogDefaults.backgroundColor(),
                 materialStroke = blur != null,
                 onDismissRequest = { showPruneConfirm = false },
             ) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
+                ) {
+                    Text(
+                        text = "每项目保留份数",
+                        style = COUITheme.textStyles.bodyXS,
+                        color = colors.labelSecondary,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf(3, 5, 10).forEach { count ->
+                            val selected = selectedKeepCount == count
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(CircleShape)
+                                    .background(if (selected) colors.primary else subtleSurfaceColor())
+                                    .border(
+                                        width = if (selected) 0.75.dp else 0.5.dp,
+                                        color = if (selected) colors.primary else colors.divider.copy(alpha = 0.28f),
+                                        shape = CircleShape,
+                                    )
+                                    .clickable(enabled = !busy) { selectedKeepCount = count }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "保留 $count 份",
+                                    style = COUITheme.textStyles.bodyXS,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (selected) colors.labelOnColor else colors.labelPrimary,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
                 DialogButtonBar(
                     negative = DialogButtonBarAction("取消", onClick = { showPruneConfirm = false }),
-                    positive = DialogButtonBarAction(
-                        text = "确认清理",
-                        recommended = true,
-                        onClick = {
-                            showPruneConfirm = false
-                            onPruneBackups()
-                        },
-                    ),
+                    positive = if (!busy) {
+                        DialogButtonBarAction(
+                            text = "确认清理",
+                            recommended = true,
+                            onClick = {
+                                val keep = selectedKeepCount
+                                showPruneConfirm = false
+                                onPruneBackups(keep)
+                            },
+                        )
+                    } else {
+                        null
+                    },
                 )
             }
             OverlayDialog(
@@ -105,13 +180,17 @@ internal fun BackupsPage(
                 DialogButtonBar(
                     negative = DialogButtonBarAction("取消", onClick = { rollbackTarget = null }),
                     positive = null,
-                    neutral = DialogButtonBarAction(
-                        text = "确认回滚",
-                        onClick = {
-                            target?.let(onRollback)
-                            rollbackTarget = null
-                        },
-                    ),
+                    neutral = if (!busy && !pixcakeRunning) {
+                        DialogButtonBarAction(
+                            text = "确认回滚",
+                            onClick = {
+                                target?.let(onRollback)
+                                rollbackTarget = null
+                            },
+                        )
+                    } else {
+                        null
+                    },
                 )
             }
         },
@@ -173,35 +252,83 @@ internal fun BackupsPage(
                     CardListGroup {
                         backups.forEach { bak ->
                             val st = bak.state
-                            val canRollback = st.status != "rolled_back" && !pixcakeRunning
+                            val canRollback = st.status != "rolled_back" && !pixcakeRunning && !busy
+                            val (statusLabel, statusColor) = when (st.status) {
+                                "committed" -> "已完成" to colors.success
+                                "rolled_back" -> "已回滚" to colors.labelTertiary
+                                "publishing", "registering" -> "执行中断" to colors.orange
+                                "failed" -> "失败" to colors.error
+                                else -> st.status to colors.labelSecondary
+                            }
+                            val errText = st.error?.takeIf { it.isNotBlank() }
                             item {
                                 BasicComponent(
                                     title = "${st.projectName} (${st.projectId})",
-                                    summary = "${st.createdUtc.take(19).replace('T', ' ')} · ${if (st.mode == "update") "更新覆盖" else "新建导入"} · ${st.status}",
+                                    summary = "${formatLocalTime(st.createdUtc)} · ${if (st.mode == "update") "更新覆盖" else "新建导入"}",
                                     startAction = {
                                         Icon(
                                             imageVector = COUIIcons.Undo,
                                             contentDescription = null,
                                             modifier = Modifier.size(24.dp),
-                                            tint = if (st.status == "rolled_back") colors.labelTertiary else colors.primary,
+                                            tint = when (st.status) {
+                                                "rolled_back" -> colors.labelTertiary
+                                                "failed" -> colors.error
+                                                "publishing", "registering" -> colors.orange
+                                                else -> colors.primary
+                                            },
                                         )
                                     },
                                     endActions = {
-                                        if (st.status == "rolled_back") {
-                                            Text(
-                                                text = "已回滚",
-                                                style = COUITheme.textStyles.bodyS,
-                                                color = colors.labelTertiary,
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            StatusDotPill(
+                                                text = statusLabel,
+                                                dotColor = statusColor,
+                                                containerColor = statusColor.copy(alpha = if (colors.isDark) 0.16f else 0.12f),
+                                                textColor = statusColor,
                                             )
-                                        } else {
-                                            TextButton(
-                                                text = "回滚",
-                                                onClick = { rollbackTarget = bak },
-                                                enabled = canRollback,
-                                                colors = ButtonDefaults.textButtonColors(),
-                                                minHeight = 32.dp,
-                                                insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                            )
+                                            if (st.status != "rolled_back") {
+                                                TextButton(
+                                                    text = "回滚",
+                                                    onClick = { rollbackTarget = bak },
+                                                    enabled = canRollback,
+                                                    colors = ButtonDefaults.textButtonColors(),
+                                                    minHeight = 32.dp,
+                                                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                                )
+                                            }
+                                        }
+                                    },
+                                    bottomAction = errText?.let { errMsg ->
+                                        {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(top = 6.dp)
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(colors.error.copy(alpha = if (colors.isDark) 0.14f else 0.08f))
+                                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Text(
+                                                    text = errMsg,
+                                                    style = COUITheme.textStyles.bodyXS,
+                                                    color = colors.error,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                TextButton(
+                                                    text = "复制错误",
+                                                    onClick = { onCopyText(errMsg, "错误信息") },
+                                                    colors = ButtonDefaults.textButtonColors(),
+                                                    minHeight = 26.dp,
+                                                    insideMargin = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                                )
+                                            }
                                         }
                                     },
                                 )

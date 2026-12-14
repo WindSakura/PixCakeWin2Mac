@@ -3,14 +3,24 @@ package ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -18,20 +28,27 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import bridge.TauriBridge
 import io.github.suqi8.coui.kmp.basic.BasicComponent
+import io.github.suqi8.coui.kmp.basic.ButtonDefaults
 import io.github.suqi8.coui.kmp.basic.Card
 import io.github.suqi8.coui.kmp.basic.CardListGroup
 import io.github.suqi8.coui.kmp.basic.Icon
 import io.github.suqi8.coui.kmp.basic.IconButton
 import io.github.suqi8.coui.kmp.basic.Text
+import io.github.suqi8.coui.kmp.basic.TextButton
 import io.github.suqi8.coui.kmp.blur.MaterialBlurDefaults
 import io.github.suqi8.coui.kmp.icon.COUIIcons
+import io.github.suqi8.coui.kmp.icon.extended.Close
 import io.github.suqi8.coui.kmp.icon.extended.Delete
 import io.github.suqi8.coui.kmp.icon.extended.Folder
 import io.github.suqi8.coui.kmp.icon.extended.Refresh
+import io.github.suqi8.coui.kmp.icon.extended.Search
 import io.github.suqi8.coui.kmp.layout.DialogButtonBar
 import io.github.suqi8.coui.kmp.layout.DialogButtonBarAction
 import io.github.suqi8.coui.kmp.layout.DialogDefaults
@@ -43,22 +60,57 @@ import model.DaemonStatusSnapshot
 @Composable
 internal fun ActivityPage(
     status: DaemonStatusSnapshot,
+    busy: Boolean,
+    escapeTick: Int,
+    onOverlayOpenChanged: (Boolean) -> Unit,
     onSyncNow: () -> Unit,
     onClearLogs: () -> Unit,
     onOpenLogFolder: () -> Unit,
     onCopyText: (String, String) -> Unit,
 ) {
-    var errorsOnly by remember { mutableStateOf(TauriBridge.getPref("errors_only") == "1") }
+    var logLevelFilter by remember {
+        val saved = TauriBridge.getPref("log_level_filter")
+        val initial = when (saved) {
+            "all", "warn_up", "error" -> saved
+            else -> if (TauriBridge.getPref("errors_only") == "1") "warn_up" else "all"
+        }
+        mutableStateOf(initial)
+    }
+    var logSearchQuery by remember { mutableStateOf("") }
     var showClearConfirm by remember { mutableStateOf(false) }
     val colors = COUITheme.colorScheme
-    val visibleLogs = remember(status.recentLogs, errorsOnly) {
-        val base = if (errorsOnly) {
-            status.recentLogs.filter { it.level == "error" || it.level == "warn" }
-        } else {
-            status.recentLogs
-        }
-        base.take(120)
+
+    LaunchedEffect(showClearConfirm) {
+        onOverlayOpenChanged(showClearConfirm)
     }
+    DisposableEffect(Unit) {
+        onDispose { onOverlayOpenChanged(false) }
+    }
+
+    LaunchedEffect(escapeTick) {
+        if (escapeTick > 0) {
+            showClearConfirm = false
+        }
+    }
+
+    val errorOrWarnLogs = remember(status.recentLogs) {
+        status.recentLogs.filter { it.level == "error" || it.level == "warn" }
+    }
+    val filteredAll = remember(status.recentLogs, logLevelFilter, logSearchQuery) {
+        val q = logSearchQuery.trim().lowercase()
+        status.recentLogs.filter { log ->
+            val levelOk = when (logLevelFilter) {
+                "error" -> log.level == "error"
+                "warn_up" -> log.level == "error" || log.level == "warn"
+                else -> true
+            }
+            if (!levelOk) return@filter false
+            if (q.isEmpty()) return@filter true
+            log.message.lowercase().contains(q) || log.level.lowercase().contains(q)
+        }
+    }
+    val totalFilteredCount = filteredAll.size
+    val visibleLogs = remember(filteredAll) { filteredAll.take(120) }
 
     CouiPage(
         title = "动态与队列",
@@ -68,11 +120,25 @@ internal fun ActivityPage(
             IconButton(onClick = onOpenLogFolder) {
                 Icon(COUIIcons.Folder, contentDescription = "打开日志目录", tint = colors.labelPrimary)
             }
-            IconButton(onClick = { showClearConfirm = true }) {
-                Icon(COUIIcons.Delete, contentDescription = "清空日志", tint = colors.labelPrimary)
+            IconButton(
+                onClick = { showClearConfirm = true },
+                enabled = !busy,
+            ) {
+                Icon(
+                    COUIIcons.Delete,
+                    contentDescription = "清空日志",
+                    tint = if (busy) colors.labelTertiary else colors.labelPrimary,
+                )
             }
-            IconButton(onClick = onSyncNow) {
-                Icon(COUIIcons.Refresh, contentDescription = "刷新", tint = colors.primary)
+            IconButton(
+                onClick = onSyncNow,
+                enabled = !busy,
+            ) {
+                Icon(
+                    COUIIcons.Refresh,
+                    contentDescription = "刷新",
+                    tint = if (busy) colors.labelTertiary else colors.primary,
+                )
             }
         },
         overlays = {
@@ -88,14 +154,18 @@ internal fun ActivityPage(
             ) {
                 DialogButtonBar(
                     negative = DialogButtonBarAction("取消", onClick = { showClearConfirm = false }),
-                    positive = DialogButtonBarAction(
-                        text = "确认清空",
-                        recommended = true,
-                        onClick = {
-                            showClearConfirm = false
-                            onClearLogs()
-                        },
-                    ),
+                    positive = if (!busy) {
+                        DialogButtonBarAction(
+                            text = "确认清空",
+                            recommended = true,
+                            onClick = {
+                                showClearConfirm = false
+                                onClearLogs()
+                            },
+                        )
+                    } else {
+                        null
+                    },
                 )
             }
         },
@@ -136,7 +206,7 @@ internal fun ActivityPage(
                             title = "上次扫描时间",
                             endActions = {
                                 Text(
-                                    text = status.lastScanUtc?.take(19)?.replace('T', ' ') ?: "尚未扫描",
+                                    text = status.lastScanUtc?.takeIf { it.isNotBlank() }?.let { formatLocalTime(it) } ?: "尚未扫描",
                                     style = COUITheme.textStyles.bodyM,
                                     color = colors.labelTertiary,
                                 )
@@ -171,6 +241,8 @@ internal fun ActivityPage(
         }
 
         item(key = "logs_section") {
+            var searchFocused by remember { mutableStateOf(false) }
+            val subtleBorder = colors.divider.copy(alpha = 0.28f)
             Row(
                 modifier = Modifier.fillMaxWidth().padding(end = 16.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -179,33 +251,139 @@ internal fun ActivityPage(
                 Box(modifier = Modifier.weight(1f)) {
                     PreferenceCategory(title = "近期同步日志（点击条目可复制）")
                 }
-                val filterShape = CircleShape
-                Box(
-                    modifier = Modifier
-                        .clip(filterShape)
-                        .background(if (errorsOnly) colors.primary else colors.cardBackground)
-                        .border(
-                            width = if (errorsOnly) 0.75.dp else 0.5.dp,
-                            color = if (errorsOnly) colors.primary else colors.divider.copy(alpha = 0.28f),
-                            shape = filterShape,
-                        )
-                        .clickable {
-                            errorsOnly = !errorsOnly
-                            TauriBridge.setPref("errors_only", if (errorsOnly) "1" else "0")
+                TextButton(
+                    text = "复制错误日志",
+                    onClick = {
+                        val content = errorOrWarnLogs.joinToString("\n") { log ->
+                            "[${formatLocalTime(log.timestampUtc)}] [${log.level.uppercase()}] ${log.message}"
                         }
-                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                        onCopyText(content, "错误日志（${errorOrWarnLogs.size} 条）")
+                    },
+                    enabled = errorOrWarnLogs.isNotEmpty(),
+                    colors = ButtonDefaults.textButtonColors(),
+                    minHeight = 30.dp,
+                    insideMargin = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(38.dp)
+                        .clip(CircleShape)
+                        .background(colors.cardBackground)
+                        .border(
+                            width = if (searchFocused) 1.2.dp else 0.5.dp,
+                            color = if (searchFocused) colors.primary.copy(alpha = 0.72f) else subtleBorder,
+                            shape = CircleShape,
+                        )
+                        .padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = if (errorsOnly) "显示全部" else "仅看错误",
-                        style = COUITheme.textStyles.bodyXS,
-                        fontWeight = FontWeight.Medium,
-                        color = if (errorsOnly) colors.labelOnColor else colors.labelSecondary,
+                    Icon(
+                        imageVector = COUIIcons.Search,
+                        contentDescription = null,
+                        tint = if (searchFocused) colors.primary else colors.labelTertiary,
+                        modifier = Modifier.size(16.dp),
                     )
+                    Spacer(Modifier.width(8.dp))
+                    Box(
+                        modifier = Modifier.weight(1f),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (logSearchQuery.isEmpty()) {
+                            Text(
+                                text = "搜索日志关键字或级别…",
+                                style = COUITheme.textStyles.bodyM,
+                                color = colors.labelTertiary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        BasicTextField(
+                            value = logSearchQuery,
+                            onValueChange = { logSearchQuery = it },
+                            singleLine = true,
+                            textStyle = COUITheme.textStyles.bodyM.copy(color = colors.labelPrimary),
+                            cursorBrush = SolidColor(colors.primary),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { searchFocused = it.isFocused },
+                        )
+                    }
+                    if (logSearchQuery.isNotEmpty()) {
+                        Spacer(Modifier.width(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(20.dp)
+                                .clip(CircleShape)
+                                .background(subtleSurfaceColor(darkAlpha = 0.12f, lightAlpha = 0.08f))
+                                .clickable { logSearchQuery = "" },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = COUIIcons.Close,
+                                contentDescription = "清除搜索",
+                                tint = colors.labelSecondary,
+                                modifier = Modifier.size(12.dp),
+                            )
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    listOf(
+                        "all" to "全部",
+                        "warn_up" to "警告及以上",
+                        "error" to "仅错误",
+                    ).forEach { (key, label) ->
+                        val active = logLevelFilter == key
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (active) colors.primary else colors.cardBackground)
+                                .border(
+                                    width = if (active) 0.75.dp else 0.5.dp,
+                                    color = if (active) colors.primary else subtleBorder,
+                                    shape = CircleShape,
+                                )
+                                .clickable {
+                                    logLevelFilter = key
+                                    TauriBridge.setPref("log_level_filter", key)
+                                }
+                                .padding(horizontal = 12.dp, vertical = 5.dp),
+                        ) {
+                            Text(
+                                text = label,
+                                style = COUITheme.textStyles.bodyXS,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (active) colors.labelOnColor else colors.labelSecondary,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
             }
             Card(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp)) {
                 if (visibleLogs.isEmpty()) {
-                    BasicComponent(title = if (errorsOnly) "当前无错误或警告日志" else "暂无日志")
+                    val emptyTitle = when {
+                        logSearchQuery.isNotBlank() -> "未找到匹配「${logSearchQuery.trim()}」的日志"
+                        logLevelFilter == "error" -> "当前无错误日志"
+                        logLevelFilter == "warn_up" -> "当前无错误或警告日志"
+                        else -> "暂无日志"
+                    }
+                    BasicComponent(title = emptyTitle)
                 } else {
                     CardListGroup {
                         visibleLogs.forEach { log ->
@@ -215,7 +393,7 @@ internal fun ActivityPage(
                                 "warn" -> colors.orange
                                 else -> colors.primary
                             }
-                            val tsText = log.timestampUtc.take(19).replace('T', ' ')
+                            val tsText = formatLocalTime(log.timestampUtc)
                             item {
                                 BasicComponent(
                                     title = log.message,
@@ -229,6 +407,23 @@ internal fun ActivityPage(
                                                 .size(8.dp)
                                                 .clip(CircleShape)
                                                 .background(dot),
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                        if (totalFilteredCount > 120) {
+                            item {
+                                BasicComponent(
+                                    title = "仅展示最新 120 / 共 $totalFilteredCount 条，完整日志请打开日志目录查看",
+                                    onClick = onOpenLogFolder,
+                                    endActions = {
+                                        TextButton(
+                                            text = "打开目录",
+                                            onClick = onOpenLogFolder,
+                                            colors = ButtonDefaults.textButtonColors(),
+                                            minHeight = 30.dp,
+                                            insideMargin = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                         )
                                     },
                                 )

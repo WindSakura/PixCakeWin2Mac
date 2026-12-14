@@ -1,5 +1,6 @@
 use crate::config::{
-    load_hub_config, load_local_config, HubConfig, LocalConfig, RuntimePaths, SyncPolicy,
+    load_hub_config, load_local_config, HubConfig, LocalConfig, PathMappingRule, RuntimePaths,
+    SyncPolicy,
 };
 use crate::hub::{
     heal_synced_markers, load_local_sync_state, pull_project_from_hub, push_project_to_hub,
@@ -13,10 +14,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const MAX_LOG_ENTRIES: usize = 300;
 const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -41,11 +42,20 @@ pub struct PendingApplyItem {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncTrigger {
+    Manual,
+    Periodic,
+    PixCakeExited,
+}
+
 #[derive(Debug, Clone)]
 struct FailedSyncRecord {
     rev_id: String,
     error: String,
     unmapped_prefixes: Vec<String>,
+    attempts: u32,
+    next_retry_at: Instant,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +121,9 @@ pub struct SyncEngineService {
     logs: Mutex<VecDeque<LogEntry>>,
     log_file_lock: Mutex<()>,
     failed_revs: Mutex<HashMap<String, FailedSyncRecord>>,
+    local_cfg_cache: Mutex<Option<((u64, u128), LocalConfig)>>,
+    last_mount_reachability: Mutex<HashMap<String, bool>>,
+    incomplete_recovery_pending: AtomicBool,
     backup_cache: Mutex<Option<(Instant, Vec<BackupSummary>)>>,
     storage_cache: Arc<Mutex<Option<(Instant, StorageStats)>>>,
     storage_refreshing: Arc<AtomicBool>,
@@ -123,8 +136,53 @@ pub struct SyncEngineService {
     last_notified_issue: Mutex<String>,
 }
 
+struct SyncStateGuard<'a>(&'a Mutex<String>);
+
+impl Drop for SyncStateGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = "idle".into();
+    }
+}
+
 fn project_key(account: &str, project_id: i64) -> String {
     format!("{account}:{project_id}")
+}
+
+fn failure_backoff(attempts: u32) -> Duration {
+    match attempts {
+        1 => Duration::from_secs(60),
+        2 => Duration::from_secs(300),
+        _ => Duration::from_secs(900),
+    }
+}
+
+fn file_cache_stamp(path: &Path) -> Option<(u64, u128)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime))
+}
+
+fn should_skip_failed_project(
+    rec: &FailedSyncRecord,
+    rev_token: &str,
+    now: Instant,
+    target_os: TargetOs,
+    mappings: &[PathMappingRule],
+) -> bool {
+    if rec.rev_id != rev_token || now >= rec.next_retry_at {
+        return false;
+    }
+    if rec.unmapped_prefixes.is_empty() {
+        return true;
+    }
+    rec.unmapped_prefixes
+        .iter()
+        .any(|pref| !is_prefix_mapped(pref, target_os, mappings))
 }
 
 fn parse_log_line(line: &str) -> Option<LogEntry> {
@@ -159,6 +217,9 @@ impl SyncEngineService {
             logs: Mutex::new(initial_logs),
             log_file_lock: Mutex::new(()),
             failed_revs: Mutex::new(HashMap::new()),
+            local_cfg_cache: Mutex::new(None),
+            last_mount_reachability: Mutex::new(HashMap::new()),
+            incomplete_recovery_pending: AtomicBool::new(true),
             backup_cache: Mutex::new(None),
             storage_cache: Arc::new(Mutex::new(None)),
             storage_refreshing: Arc::new(AtomicBool::new(false)),
@@ -309,15 +370,32 @@ impl SyncEngineService {
     ) {
         let err_str = error.into();
         let unmapped_prefixes = extract_unmapped_prefixes_from_error(&err_str);
+        let rev_id = rev_id.unwrap_or("local").to_string();
+        let key = project_key(account, project_id);
         let mut map = self.failed_revs.lock().unwrap_or_else(|e| e.into_inner());
+        let attempts = map
+            .get(&key)
+            .filter(|prev| prev.rev_id == rev_id)
+            .map(|prev| prev.attempts.saturating_add(1))
+            .unwrap_or(1);
         map.insert(
-            project_key(account, project_id),
+            key,
             FailedSyncRecord {
-                rev_id: rev_id.unwrap_or("local").to_string(),
+                rev_id,
                 error: err_str,
                 unmapped_prefixes,
+                attempts,
+                next_retry_at: Instant::now() + failure_backoff(attempts),
             },
         );
+    }
+
+    fn reset_failure_backoffs(&self) {
+        let now = Instant::now();
+        let mut map = self.failed_revs.lock().unwrap_or_else(|e| e.into_inner());
+        for rec in map.values_mut() {
+            rec.next_retry_at = now;
+        }
     }
 
     pub fn clear_failure(&self, account: &str, project_id: i64) {
@@ -410,6 +488,108 @@ impl SyncEngineService {
         roots
     }
 
+    fn journal_roots(&self, local_cfg: &LocalConfig) -> Vec<PathBuf> {
+        self.backup_roots(local_cfg)
+    }
+
+    fn has_incomplete_journals(roots: &[PathBuf]) -> bool {
+        list_backups(roots)
+            .iter()
+            .any(|b| b.state.status != "committed" && b.state.status != "rolled_back")
+    }
+
+    fn recover_incomplete_imports_locked(
+        &self,
+        local_cfg: Option<&LocalConfig>,
+        pixcake_running: bool,
+    ) -> usize {
+        let owned_cfg;
+        let local_cfg = match local_cfg {
+            Some(cfg) => cfg,
+            None => match self.load_local_config_cached() {
+                Ok(cfg) => {
+                    owned_cfg = cfg;
+                    &owned_cfg
+                }
+                Err(err) => {
+                    self.log(
+                        "error",
+                        format!("读取本地配置失败，无法检查未完成导入事务：{err}"),
+                    );
+                    return 0;
+                }
+            },
+        };
+
+        let roots = self.journal_roots(local_cfg);
+        if pixcake_running {
+            if Self::has_incomplete_journals(&roots) {
+                self.log(
+                    "warn",
+                    "检测到上次中断的导入事务，像素蛋糕正在运行，待退出后将自动回滚恢复",
+                );
+            }
+            self.incomplete_recovery_pending
+                .store(true, Ordering::Release);
+            return 0;
+        }
+
+        let results = crate::snapshot::recover_incomplete_journals(&roots, false);
+        let mut recovered = 0usize;
+        for (dir, res) in results {
+            match res {
+                Ok(state) => {
+                    recovered += 1;
+                    self.log(
+                        "warn",
+                        format!(
+                            "已自动回滚恢复上次未完成的导入事务：「{}」({}) [{}]",
+                            state.project_name,
+                            state.project_id,
+                            dir.display()
+                        ),
+                    );
+                }
+                Err(err) => {
+                    self.log(
+                        "error",
+                        format!(
+                            "自动恢复未完成导入事务失败（{}）：{err}",
+                            dir.display()
+                        ),
+                    );
+                }
+            }
+        }
+        if recovered > 0 {
+            self.invalidate_backup_cache();
+        }
+        self.incomplete_recovery_pending
+            .store(false, Ordering::Release);
+        recovered
+    }
+
+    pub fn recover_incomplete_imports(&self) -> usize {
+        self.with_sync_lock(|| {
+            let running = is_pixcake_running();
+            self.recover_incomplete_imports_locked(None, running)
+        })
+    }
+
+    pub fn poll_pixcake_running(&self) -> (bool, bool, bool) {
+        let now_running = is_pixcake_running();
+        let prev = {
+            let mut lr = self
+                .last_pixcake_running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = *lr;
+            *lr = now_running;
+            prev
+        };
+        (now_running, prev != now_running, prev && !now_running)
+    }
+
     fn cached_backups(&self, local_cfg: &LocalConfig) -> Vec<BackupSummary> {
         {
             let cache = self.backup_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -427,7 +607,7 @@ impl SyncEngineService {
 
     pub fn prune_backups(&self, keep_per_project: usize) -> Result<usize> {
         let removed = self.with_sync_lock(|| {
-            let local_cfg = load_local_config(&self.paths)?;
+            let local_cfg = self.load_local_config_cached()?;
             let roots = self.backup_roots(&local_cfg);
             Ok::<usize, anyhow::Error>(prune_old_backups(&roots, keep_per_project))
         })?;
@@ -439,18 +619,82 @@ impl SyncEngineService {
         Ok(removed)
     }
 
+    pub fn load_local_config_cached(&self) -> Result<LocalConfig> {
+        if let Some(stamp) = file_cache_stamp(&self.paths.config_file) {
+            let cache = self
+                .local_cfg_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_stamp, ref cfg)) = *cache {
+                if cached_stamp == stamp {
+                    return Ok(cfg.clone());
+                }
+            }
+        }
+        let fresh = load_local_config(&self.paths)?;
+        let new_stamp = file_cache_stamp(&self.paths.config_file);
+        let mut cache = self
+            .local_cfg_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *cache = new_stamp.map(|s| (s, fresh.clone()));
+        Ok(fresh)
+    }
+
     pub fn load_configs(&self) -> Result<(LocalConfig, HubConfig)> {
-        let local_cfg = load_local_config(&self.paths)?;
+        let local_cfg = self.load_local_config_cached()?;
         let hub_cfg = load_hub_config(&PathBuf::from(&local_cfg.sync_hub_dir))?;
         Ok((local_cfg, hub_cfg))
     }
 
-    pub fn get_status_snapshot(&self) -> Result<DaemonStatusSnapshot> {
-        let (local_cfg, hub_cfg) = self.load_configs()?;
-        let local_state = load_local_sync_state(&self.paths);
-        let running = is_pixcake_running();
-        let mut projects = scan_projects(&local_cfg, &hub_cfg, &local_state, running)?;
+    fn probe_mounts(&self, hub_cfg: &HubConfig) -> (Vec<MountStatus>, bool) {
+        let is_win = crate::config::current_os_name() == "windows";
+        let mut seen_mount_targets = std::collections::HashSet::new();
+        let mut current_reachability = HashMap::new();
+        let mut mounts = Vec::new();
 
+        for rule in &hub_cfg.mappings {
+            let checked = if is_win {
+                &rule.windows_prefix
+            } else {
+                &rule.mac_prefix
+            };
+            let dedup_key = checked.trim().to_ascii_lowercase();
+            if !seen_mount_targets.insert(dedup_key.clone()) {
+                continue;
+            }
+            let reachable = Path::new(checked).exists();
+            current_reachability.insert(dedup_key, reachable);
+            mounts.push(MountStatus {
+                id: rule.id.clone(),
+                label: rule.label.clone(),
+                windows_prefix: rule.windows_prefix.clone(),
+                mac_prefix: rule.mac_prefix.clone(),
+                reachable,
+            });
+        }
+
+        let mut any_recovered = false;
+        let mut prev_map = self
+            .last_mount_reachability
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (key, &now_reachable) in &current_reachability {
+            if matches!(prev_map.get(key), Some(false)) && now_reachable {
+                any_recovered = true;
+            }
+        }
+        *prev_map = current_reachability;
+        (mounts, any_recovered)
+    }
+
+    fn build_status_snapshot_from(
+        &self,
+        local_cfg: &LocalConfig,
+        hub_cfg: &HubConfig,
+        running: bool,
+        mut projects: Vec<SyncedProjectView>,
+    ) -> DaemonStatusSnapshot {
         let failed_snapshot = self
             .failed_revs
             .lock()
@@ -464,10 +708,12 @@ impl SyncEngineService {
         let current_target_os = TargetOs::current();
 
         for p in &mut projects {
+            let key = project_key(&p.account, p.project_id);
             if p.status == SyncStatus::Synced {
-                // Auto-clear stale error if project is now synced
-                self.clear_failure(&p.account, p.project_id);
-            } else if let Some(rec) = failed_snapshot.get(&project_key(&p.account, p.project_id)) {
+                if failed_snapshot.contains_key(&key) {
+                    self.clear_failure(&p.account, p.project_id);
+                }
+            } else if let Some(rec) = failed_snapshot.get(&key) {
                 p.last_error = Some(rec.error.clone());
                 let active_unmapped: Vec<String> = rec
                     .unmapped_prefixes
@@ -513,32 +759,12 @@ impl SyncEngineService {
             }
         };
 
-        let backups = self.cached_backups(&local_cfg);
-        let storage_stats = self.cached_storage_stats(&local_cfg, backups.len());
-        let is_win = crate::config::current_os_name() == "windows";
-        let mut seen_mount_targets = std::collections::HashSet::new();
-        let mounts: Vec<MountStatus> = hub_cfg
-            .mappings
-            .iter()
-            .filter_map(|rule| {
-                let checked = if is_win {
-                    &rule.windows_prefix
-                } else {
-                    &rule.mac_prefix
-                };
-                let dedup_key = checked.trim().to_ascii_lowercase();
-                if !seen_mount_targets.insert(dedup_key) {
-                    return None;
-                }
-                Some(MountStatus {
-                    id: rule.id.clone(),
-                    label: rule.label.clone(),
-                    windows_prefix: rule.windows_prefix.clone(),
-                    mac_prefix: rule.mac_prefix.clone(),
-                    reachable: std::path::Path::new(checked).exists(),
-                })
-            })
-            .collect();
+        let backups = self.cached_backups(local_cfg);
+        let storage_stats = self.cached_storage_stats(local_cfg, backups.len());
+        let (mounts, mount_recovered) = self.probe_mounts(hub_cfg);
+        if mount_recovered {
+            self.reset_failure_backoffs();
+        }
         let recent_logs = self
             .logs
             .lock()
@@ -552,7 +778,7 @@ impl SyncEngineService {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
 
-        Ok(DaemonStatusSnapshot {
+        DaemonStatusSnapshot {
             portable_mode: self.paths.portable,
             app_dir: self.paths.app_dir.to_string_lossy().into_owned(),
             current_os: crate::config::current_os_name().into(),
@@ -569,30 +795,40 @@ impl SyncEngineService {
             projects,
             recent_logs,
             backups,
-        })
+        }
     }
 
-    /// Execute one background sync cycle (safe to call from timer, file watcher, or manual trigger).
-    pub fn run_sync_cycle(&self, manual: bool) -> Result<DaemonStatusSnapshot> {
+    pub fn get_status_snapshot(&self) -> Result<DaemonStatusSnapshot> {
+        let (local_cfg, hub_cfg) = self.load_configs()?;
+        let local_state = load_local_sync_state(&self.paths);
+        let running = is_pixcake_running();
+        let projects = scan_projects(&local_cfg, &hub_cfg, &local_state, running)?;
+        Ok(self.build_status_snapshot_from(&local_cfg, &hub_cfg, running, projects))
+    }
+
+    /// Execute one background sync cycle with an explicit trigger.
+    pub fn run_sync_cycle_with_trigger(&self, trigger: SyncTrigger) -> Result<DaemonStatusSnapshot> {
         let _guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (local_cfg, hub_cfg) = self.load_configs()?;
         let running = is_pixcake_running();
 
-        let prev_running = {
-            let mut lr = self
-                .last_pixcake_running
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let prev = *lr;
-            *lr = running;
-            prev
-        };
-        let just_exited = prev_running && !running;
+        if self.incomplete_recovery_pending.load(Ordering::Acquire) && !running {
+            self.recover_incomplete_imports_locked(Some(&local_cfg), false);
+        }
+
+        let manual = trigger == SyncTrigger::Manual;
+        let just_exited = trigger == SyncTrigger::PixCakeExited;
         if just_exited {
             self.log("info", "检测到像素蛋糕已正常退出，开始检查待同步项目…");
+            self.reset_failure_backoffs();
         }
         if manual {
             self.clear_all_failures();
+        }
+
+        let (_, mount_recovered) = self.probe_mounts(&hub_cfg);
+        if mount_recovered {
+            self.reset_failure_backoffs();
         }
 
         if !manual
@@ -602,17 +838,22 @@ impl SyncEngineService {
                 .last_scan_utc
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(chrono::Local::now().to_rfc3339());
-            return self.get_status_snapshot();
+            let local_state = load_local_sync_state(&self.paths);
+            let projects = scan_projects(&local_cfg, &hub_cfg, &local_state, running)?;
+            return Ok(self.build_status_snapshot_from(&local_cfg, &hub_cfg, running, projects));
         }
         if !manual && local_cfg.sync_policy == SyncPolicy::AutoOnExit && !just_exited {
             *self
                 .last_scan_utc
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(chrono::Local::now().to_rfc3339());
-            return self.get_status_snapshot();
+            let local_state = load_local_sync_state(&self.paths);
+            let projects = scan_projects(&local_cfg, &hub_cfg, &local_state, running)?;
+            return Ok(self.build_status_snapshot_from(&local_cfg, &hub_cfg, running, projects));
         }
 
         *self.sync_state.lock().unwrap_or_else(|e| e.into_inner()) = "syncing".into();
+        let state_guard = SyncStateGuard(&self.sync_state);
         if let Ok(healed) = heal_synced_markers(&self.paths, &local_cfg) {
             if healed > 0 {
                 self.log(
@@ -628,6 +869,17 @@ impl SyncEngineService {
         let mut pulled_ok = 0usize;
         let mut cycle_conflicts = 0usize;
 
+        let now = Instant::now();
+        let current_target_os = TargetOs::current();
+        let failed_snapshot = if !manual {
+            self.failed_revs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        } else {
+            HashMap::new()
+        };
+
         let mut actionable: Vec<(&SyncedProjectView, &'static str, &str)> = Vec::new();
         for proj in &projects {
             if !proj.auto_sync {
@@ -637,15 +889,16 @@ impl SyncEngineService {
             let rev_token = proj.remote_rev_id.as_deref().unwrap_or("local");
 
             if !manual {
-                let already_failed_same_rev = self
-                    .failed_revs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&key)
-                    .map(|rec| rec.rev_id == rev_token)
-                    .unwrap_or(false);
-                if already_failed_same_rev {
-                    continue;
+                if let Some(rec) = failed_snapshot.get(&key) {
+                    if should_skip_failed_project(
+                        rec,
+                        rev_token,
+                        now,
+                        current_target_os,
+                        &hub_cfg.mappings,
+                    ) {
+                        continue;
+                    }
                 }
             }
 
@@ -778,12 +1031,16 @@ impl SyncEngineService {
         if any_imported || pushed_ok > 0 {
             self.invalidate_backup_cache();
         }
-        *self.sync_state.lock().unwrap_or_else(|e| e.into_inner()) = "idle".into();
+        drop(state_guard);
         *self
             .last_scan_utc
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(chrono::Local::now().to_rfc3339());
-        let snapshot = self.get_status_snapshot()?;
+        let snapshot = if pushed_ok == 0 && pulled_ok == 0 {
+            self.build_status_snapshot_from(&local_cfg, &hub_cfg, running, projects)
+        } else {
+            self.get_status_snapshot()?
+        };
 
         if !manual && (pushed_ok > 0 || pulled_ok > 0) {
             self.notify_if_enabled(
@@ -835,5 +1092,20 @@ impl SyncEngineService {
         }
 
         Ok(snapshot)
+    }
+
+    /// Execute one background sync cycle (safe to call from timer, file watcher, or manual trigger).
+    pub fn run_sync_cycle(&self, manual: bool) -> Result<DaemonStatusSnapshot> {
+        let trigger = if manual {
+            SyncTrigger::Manual
+        } else {
+            let (_running, _flipped, just_exited) = self.poll_pixcake_running();
+            if just_exited {
+                SyncTrigger::PixCakeExited
+            } else {
+                SyncTrigger::Periodic
+            }
+        };
+        self.run_sync_cycle_with_trigger(trigger)
     }
 }
